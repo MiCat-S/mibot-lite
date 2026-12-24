@@ -2,6 +2,8 @@ package yvlu
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"image"
 	"image/png"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 
 	"github.com/MiCat-S/mibot-lite/internal/bot"
@@ -230,6 +233,64 @@ func TestYvluRefusesMoreThanFiveMessages(t *testing.T) {
 		err := service.handle(t.Context(), inv)
 		if text, ok := kit.IsUserError(err); !ok || !strings.Contains(text, "太多了") {
 			t.Errorf(".yvlu %s: %v", strings.Join(args, " "), err)
+		}
+	}
+}
+
+// fileServer 只应答文件下载：缩略图返回 thumb，原文件返回 full。
+type fileServer struct{ full, thumb []byte }
+
+func (f fileServer) Invoke(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+	request := input.(*tg.UploadGetFileRequest)
+	data := f.full
+	if request.Location.(*tg.InputDocumentFileLocation).ThumbSize != "" {
+		data = f.thumb
+	}
+	data = data[min(int(request.Offset), len(data)):]
+	output.(*tg.UploadFileBox).File = &tg.UploadFile{Type: &tg.StorageFileUnknown{}, Bytes: data}
+	return nil
+}
+
+// 引用贴纸时要把贴纸画出来：静态和视频贴纸用原文件，tgs 用缩略图；没有缩略图的 tgs
+// 不嵌媒体，也不能把消息标成贴纸。
+func TestDescribeStickerEmbedsIt(t *testing.T) {
+	webp := []byte("RIFF\x04\x00\x00\x00WEBPVP8 ")
+	thumbs := []tg.PhotoSizeClass{&tg.PhotoPathSize{Type: "j"}, &tg.PhotoSize{Type: "m", W: 128, H: 128}}
+	server := fileServer{full: []byte("full"), thumb: webp}
+	dataURL := func(mimeType string, data []byte) string {
+		return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
+	}
+	for _, c := range []struct {
+		mimeType string
+		thumbs   []tg.PhotoSizeClass
+		want     string
+	}{
+		{"image/webp", thumbs, dataURL("image/webp", server.full)},
+		{"video/webm", thumbs, dataURL("video/webm", server.full)},
+		{"application/x-tgsticker", thumbs, dataURL("image/webp", webp)},
+		{"application/x-tgsticker", nil, ""},
+	} {
+		logger := slog.New(slog.DiscardHandler)
+		client := bot.FromAPI(tg.NewClient(server), bot.NewPeerCache(), &tg.User{ID: 100, Self: true}, logger)
+		inv := &command.Invocation{Prefix: ".", Client: client, Log: logger}
+		document := &tg.Document{ID: 1, Size: 4, MimeType: c.mimeType, Thumbs: c.thumbs, Attributes: []tg.DocumentAttributeClass{
+			&tg.DocumentAttributeSticker{Alt: "😀", Stickerset: &tg.InputStickerSetEmpty{}}, &tg.DocumentAttributeVideo{W: 512, H: 512}}}
+		media := &tg.MessageMediaDocument{}
+		media.SetDocument(document)
+		raw := &tg.Message{ID: 5, PeerID: &tg.PeerChat{ChatID: 9}}
+		raw.SetMedia(media)
+
+		var item quoteMessage
+		(&yvluService{}).describeMedia(t.Context(), inv, &bot.Message{ID: 5, Raw: raw}, &item)
+		got, kind := "", ""
+		if item.Media != nil {
+			got = item.Media.URL
+		}
+		if c.want != "" {
+			kind = "sticker"
+		}
+		if got != c.want || item.MediaType != kind {
+			t.Errorf("%s（%d 张缩略图）：媒体 %q 类型 %q，应为 %q 类型 %q", c.mimeType, len(c.thumbs), got, item.MediaType, c.want, kind)
 		}
 	}
 }

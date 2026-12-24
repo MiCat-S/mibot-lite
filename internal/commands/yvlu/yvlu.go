@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,12 +33,10 @@ import (
 // 语录图片本身由远程服务渲染：本命令只负责收集谁说了什么、用的哪个头像、
 // 带什么格式，以 JSON 提交过去，再把返回的图片原样发回。文字排版、字体栈、
 // emoji 渲染都不在本进程里做。
-const quoteEndpoint = "https://quote-api-enhanced.zhetengsha.eu.org/generate.webp"
-
-// quoteUserAgent 不是摆设：该服务前面有一层过滤，凡是它不认识的请求，
-// 都会得到 403 和一个质询页。原插件发的就是这个字符串，现在也仍然能通过，
-// 所以它是协议的一部分，而不是出于礼貌才带上的。
-const quoteUserAgent = "TeleBox/0.2.1"
+//
+// 服务是自己部署的 github.com/MiCat-S/quote-api，在官方 quote-api 上加了两样这里要用的
+// 东西：头像和媒体可以用 data URL 内嵌，引用视频或视频贴纸时返回会动的 WebM。
+const quoteEndpoint = "https://yvlu.are.sb/generate.webp"
 
 type yvluConfig struct {
 	StickerSet string `json:"stickerSetShortName"`
@@ -571,13 +570,13 @@ func (s *yvluService) render(ctx context.Context, payload *quotePayload) ([]byte
 		return nil, "", err
 	}
 	response, err := httpx.Do(ctx, httpx.Request{Method: "POST", URL: quoteEndpoint, Body: encoded,
-		Headers: map[string]string{"Content-Type": "application/json", "User-Agent": quoteUserAgent},
+		Headers: map[string]string{"Content-Type": "application/json"},
 		Timeout: 60 * time.Second, MaxBytes: 20 << 20})
 	if err != nil {
 		return nil, "", kit.Failf("quote 服务不可用：%s", httpx.Reason(err))
 	}
 	if response.Status == 403 {
-		return nil, "", kit.Fail("quote 服务拒绝了请求（403），可能是它换了准入规则")
+		return nil, "", kit.Fail("quote 服务拒绝了请求（403）")
 	}
 	if !response.OK() {
 		return nil, "", kit.Failf("语录渲染服务出错了（HTTP %d），稍后再试", response.Status)
@@ -994,8 +993,7 @@ func (s *yvluService) describeDocument(ctx context.Context, inv *command.Invocat
 	}
 	switch {
 	case sticker:
-		// 贴纸本身就是语录的输出格式；再嵌入贴纸就成了贴纸套贴纸。
-		return
+		s.embedSticker(ctx, inv, message, document, item)
 	case audio != nil && !audio.Voice:
 		title := audio.Title
 		if title == "" {
@@ -1026,6 +1024,30 @@ func (s *yvluService) describeDocument(ctx context.Context, inv *command.Invocat
 	default:
 		item.Document = &quoteDoc{FileName: fileName}
 	}
+}
+
+// embedSticker 嵌入贴纸原图：静态贴纸是 WebP，视频贴纸是 WebM，渲染服务都认。
+// tgs 动画贴纸是矢量动画，服务画不了，改用 Telegram 给它配的静态缩略图。
+func (s *yvluService) embedSticker(ctx context.Context, inv *command.Invocation, message *bot.Message, document *tg.Document, item *quoteMessage) {
+	var data []byte
+	mimeType := document.MimeType
+	if mimeType == "application/x-tgsticker" {
+		thumb, err := inv.Client.DownloadThumb(ctx, document, 1<<20)
+		if err != nil {
+			inv.Log.Info("yvlu.sticker_skipped", "error", err.Error())
+			return
+		}
+		data, mimeType = thumb, http.DetectContentType(thumb)
+	} else {
+		file, err := inv.Client.DownloadMedia(ctx, message.Raw, 8<<20)
+		if err != nil {
+			inv.Log.Info("yvlu.sticker_skipped", "error", err.Error())
+			return
+		}
+		data = file.Data
+	}
+	item.MediaType = "sticker"
+	item.Media = &quotePhot{URL: "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)}
 }
 
 // decodeWaveform 按 Telegram TL 语音波形的格式，从低位开始每 5 位读取一个采样值。

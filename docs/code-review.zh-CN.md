@@ -280,7 +280,7 @@
 | [internal/commands/tts/tts.go](../internal/commands/tts/tts.go) | 文本清理、音色、合成响应、音频发送和配置持久化。设置语音服务密钥只接受收藏夹命令。 |
 | [internal/commands/tts/tts_test.go](../internal/commands/tts/tts_test.go) | `TestCleanText`、`TestReadsMiBoxData`、`TestRefusesKeyOutsideSavedMessages`（共 7 个顶层用例） |
 | [internal/commands/yvlu/yvlu.go](../internal/commands/yvlu/yvlu.go) | 引用消息的作者和实体偏移，头像、媒体和消息数量上限。 |
-| [internal/commands/yvlu/yvlu_test.go](../internal/commands/yvlu/yvlu_test.go) | `TestDescribeVoiceUnpacksWaveform`、`TestNameHashIsStableAndPositive`、`TestYvluRefusesMoreThanFiveMessages`（共 9 个顶层用例） |
+| [internal/commands/yvlu/yvlu_test.go](../internal/commands/yvlu/yvlu_test.go) | `TestDescribeVoiceUnpacksWaveform`、`TestNameHashIsStableAndPositive`、`TestYvluRefusesMoreThanFiveMessages`（共 10 个顶层用例） |
 | [internal/imaging/assets_test.go](../internal/imaging/assets_test.go) | `TestRealAnimationAssets`（共 1 个顶层用例） |
 | [internal/imaging/imaging.go](../internal/imaging/imaging.go) | 解码前的像素限额、PNG 编码、缩放裁剪、旋转与透明通道。 |
 | [internal/imaging/imaging_test.go](../internal/imaging/imaging_test.go) | `TestEncodeDecodeRoundTrip`、`TestBrightnessClampsToAlpha`、`TestOpacity`（共 11 个顶层用例） |

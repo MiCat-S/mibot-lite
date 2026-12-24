@@ -208,7 +208,7 @@ Two differences from MiBox:
   the middle step cuts every frame down to 256 colors. Here the PNG frames go straight to ffmpeg, skipping one lossy
   hop.
 - **yvlu does not convert tgs animated stickers.** That path needs Python's `rlottie-python`, which was never
-  installed on the production machine, so porting it would mean porting a feature that does not work today. The rest
+  installed on the production machine, so porting it would mean porting a feature that does not work today; quoting a tgs sticker draws its static thumbnail. The rest
   was matched against the original item by item: multiple messages come from the real history rather than
   consecutive IDs, forwards are credited to the original author, partial quotes, admin titles, emoji status and the
   large-avatar fallback.
