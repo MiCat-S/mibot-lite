@@ -3,7 +3,6 @@ package yvlu
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"image"
 	"image/png"
 	"io"
@@ -237,43 +236,30 @@ func TestYvluRefusesMoreThanFiveMessages(t *testing.T) {
 	}
 }
 
-// fileServer 只应答文件下载：缩略图返回 thumb，原文件返回 full。
-type fileServer struct{ full, thumb []byte }
+// fileServer 对任何文件下载都返回自己的内容；内容为空时下载失败。
+type fileServer []byte
 
 func (f fileServer) Invoke(_ context.Context, input bin.Encoder, output bin.Decoder) error {
-	request := input.(*tg.UploadGetFileRequest)
-	data := f.full
-	if request.Location.(*tg.InputDocumentFileLocation).ThumbSize != "" {
-		data = f.thumb
-	}
-	data = data[min(int(request.Offset), len(data)):]
-	output.(*tg.UploadFileBox).File = &tg.UploadFile{Type: &tg.StorageFileUnknown{}, Bytes: data}
+	offset := input.(*tg.UploadGetFileRequest).Offset
+	output.(*tg.UploadFileBox).File = &tg.UploadFile{Type: &tg.StorageFileUnknown{}, Bytes: f[min(int(offset), len(f)):]}
 	return nil
 }
 
-// 引用贴纸时要把贴纸画出来：静态和视频贴纸用原文件，tgs 用缩略图；没有缩略图的 tgs
-// 不嵌媒体，也不能把消息标成贴纸。
+// 引用贴纸时要把贴纸画出来：三种贴纸都嵌原文件；下载不了时不嵌媒体，也不能把消息
+// 标成贴纸。
 func TestDescribeStickerEmbedsIt(t *testing.T) {
-	webp := []byte("RIFF\x04\x00\x00\x00WEBPVP8 ")
-	thumbs := []tg.PhotoSizeClass{&tg.PhotoPathSize{Type: "j"}, &tg.PhotoSize{Type: "m", W: 128, H: 128}}
-	server := fileServer{full: []byte("full"), thumb: webp}
-	dataURL := func(mimeType string, data []byte) string {
-		return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
-	}
 	for _, c := range []struct {
-		mimeType string
-		thumbs   []tg.PhotoSizeClass
-		want     string
+		mimeType, content, want, kind string
 	}{
-		{"image/webp", thumbs, dataURL("image/webp", server.full)},
-		{"video/webm", thumbs, dataURL("video/webm", server.full)},
-		{"application/x-tgsticker", thumbs, dataURL("image/webp", webp)},
-		{"application/x-tgsticker", nil, ""},
+		{"image/webp", "full", "data:image/webp;base64,ZnVsbA==", "sticker"},
+		{"video/webm", "full", "data:video/webm;base64,ZnVsbA==", "sticker"},
+		{"application/x-tgsticker", "full", "data:application/x-tgsticker;base64,ZnVsbA==", "sticker"},
+		{"application/x-tgsticker", "", "", ""},
 	} {
 		logger := slog.New(slog.DiscardHandler)
-		client := bot.FromAPI(tg.NewClient(server), bot.NewPeerCache(), &tg.User{ID: 100, Self: true}, logger)
+		client := bot.FromAPI(tg.NewClient(fileServer(c.content)), bot.NewPeerCache(), &tg.User{ID: 100, Self: true}, logger)
 		inv := &command.Invocation{Prefix: ".", Client: client, Log: logger}
-		document := &tg.Document{ID: 1, Size: 4, MimeType: c.mimeType, Thumbs: c.thumbs, Attributes: []tg.DocumentAttributeClass{
+		document := &tg.Document{ID: 1, Size: 4, MimeType: c.mimeType, Attributes: []tg.DocumentAttributeClass{
 			&tg.DocumentAttributeSticker{Alt: "😀", Stickerset: &tg.InputStickerSetEmpty{}}, &tg.DocumentAttributeVideo{W: 512, H: 512}}}
 		media := &tg.MessageMediaDocument{}
 		media.SetDocument(document)
@@ -282,15 +268,12 @@ func TestDescribeStickerEmbedsIt(t *testing.T) {
 
 		var item quoteMessage
 		(&yvluService{}).describeMedia(t.Context(), inv, &bot.Message{ID: 5, Raw: raw}, &item)
-		got, kind := "", ""
+		got := ""
 		if item.Media != nil {
 			got = item.Media.URL
 		}
-		if c.want != "" {
-			kind = "sticker"
-		}
-		if got != c.want || item.MediaType != kind {
-			t.Errorf("%s（%d 张缩略图）：媒体 %q 类型 %q，应为 %q 类型 %q", c.mimeType, len(c.thumbs), got, item.MediaType, c.want, kind)
+		if got != c.want || item.MediaType != c.kind {
+			t.Errorf("%s（内容 %q）：媒体 %q 类型 %q，应为 %q 类型 %q", c.mimeType, c.content, got, item.MediaType, c.want, c.kind)
 		}
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
-	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,7 +34,7 @@ import (
 // emoji 渲染都不在本进程里做。
 //
 // 服务是自己部署的 github.com/MiCat-S/quote-api，在官方 quote-api 上加了两样这里要用的
-// 东西：头像和媒体可以用 data URL 内嵌，引用视频或视频贴纸时返回会动的 WebM。
+// 东西：头像和媒体可以用 data URL 内嵌，引用视频、视频贴纸或动画贴纸时返回会动的 WebM。
 const quoteEndpoint = "https://yvlu.are.sb/generate.webp"
 
 type yvluConfig struct {
@@ -1026,28 +1025,16 @@ func (s *yvluService) describeDocument(ctx context.Context, inv *command.Invocat
 	}
 }
 
-// embedSticker 嵌入贴纸原图：静态贴纸是 WebP，视频贴纸是 WebM，渲染服务都认。
-// tgs 动画贴纸是矢量动画，服务画不了，改用 Telegram 给它配的静态缩略图。
+// embedSticker 嵌入贴纸原文件：静态贴纸（WebP）、视频贴纸（WebM）和动画贴纸（tgs）
+// 渲染服务都认，后两种的语录会动。
 func (s *yvluService) embedSticker(ctx context.Context, inv *command.Invocation, message *bot.Message, document *tg.Document, item *quoteMessage) {
-	var data []byte
-	mimeType := document.MimeType
-	if mimeType == "application/x-tgsticker" {
-		thumb, err := inv.Client.DownloadThumb(ctx, document, 1<<20)
-		if err != nil {
-			inv.Log.Info("yvlu.sticker_skipped", "error", err.Error())
-			return
-		}
-		data, mimeType = thumb, http.DetectContentType(thumb)
-	} else {
-		file, err := inv.Client.DownloadMedia(ctx, message.Raw, 8<<20)
-		if err != nil {
-			inv.Log.Info("yvlu.sticker_skipped", "error", err.Error())
-			return
-		}
-		data = file.Data
+	file, err := inv.Client.DownloadMedia(ctx, message.Raw, 8<<20)
+	if err != nil {
+		inv.Log.Info("yvlu.sticker_skipped", "error", err.Error())
+		return
 	}
 	item.MediaType = "sticker"
-	item.Media = &quotePhot{URL: "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)}
+	item.Media = &quotePhot{URL: "data:" + document.MimeType + ";base64," + base64.StdEncoding.EncodeToString(file.Data)}
 }
 
 // decodeWaveform 按 Telegram TL 语音波形的格式，从低位开始每 5 位读取一个采样值。

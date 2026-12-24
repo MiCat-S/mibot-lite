@@ -207,8 +207,8 @@ Two differences from MiBox:
 - **eatgif no longer encodes a GIF first.** The original encoded the frames as a GIF and then converted that to VP9;
   the middle step cuts every frame down to 256 colors. Here the PNG frames go straight to ffmpeg, skipping one lossy
   hop.
-- **yvlu does not convert tgs animated stickers.** That path needs Python's `rlottie-python`, which was never
-  installed on the production machine, so porting it would mean porting a feature that does not work today; quoting a tgs sticker draws its static thumbnail. The rest
+- **yvlu leaves tgs animated stickers to the render service.** The original converted them locally with Python's
+  `rlottie-python`; here the file goes to the self-hosted quote-api, so the host needs nothing installed. The rest
   was matched against the original item by item: multiple messages come from the real history rather than
   consecutive IDs, forwards are credited to the original author, partial quotes, admin titles, emoji status and the
   large-avatar fallback.

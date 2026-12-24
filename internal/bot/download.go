@@ -235,16 +235,6 @@ func (c *Client) DownloadMedia(ctx context.Context, message *tg.Message, limit i
 	return nil, ErrNoMedia
 }
 
-// DownloadThumb 下载文档最大的一张缩略图；文档没有缩略图时返回 ErrNoMedia。
-func (c *Client) DownloadThumb(ctx context.Context, document *tg.Document, limit int64) ([]byte, error) {
-	size := largestPhotoSize(document.Thumbs)
-	if size == "" {
-		return nil, ErrNoMedia
-	}
-	location := &tg.InputDocumentFileLocation{ID: document.ID, AccessHash: document.AccessHash, FileReference: document.FileReference, ThumbSize: size}
-	return c.DownloadFile(ctx, location, document.DCID, limit)
-}
-
 // largestPhotoSize 从照片提供的普通尺寸里挑出最大的一个。
 func largestPhotoSize(sizes []tg.PhotoSizeClass) string {
 	best, bestArea := "", 0
