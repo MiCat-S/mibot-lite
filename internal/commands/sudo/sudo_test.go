@@ -62,9 +62,8 @@ func TestDelegationAllowed(t *testing.T) {
 		".speedtest config": true,
 		// .tr set 改的是你的默认目标语言，不能借；翻译本身可以。
 		".tr hello": true, ".tr en hello": true, ".tr set en": false, ".tr SET en": false,
-		// .sticker 存贴纸、看设置可以借；设默认包、取消默认包只限本人。
-		".sticker": true, ".sticker to my_pack": true, ".sticker TO my_pack": true,
-		".sticker my_pack": false, ".sticker cancel": false, ".sticker help x": false,
+		// .sticker 整条都能借，包括设默认包和取消默认包。
+		".sticker": true, ".sticker to my_pack": true, ".sticker my_pack": true, ".sticker cancel": true,
 	} {
 		route, ok := registry.Parse(text)
 		if !ok {
