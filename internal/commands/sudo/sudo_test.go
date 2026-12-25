@@ -45,7 +45,7 @@ func TestSureRuleMatching(t *testing.T) {
 // 能不能借按别名展开之后的真实命令判断；改设置的子命令只限本人，大小写不影响。
 func TestDelegationAllowed(t *testing.T) {
 	registry := command.New([]string{"."}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	for _, name := range []string{"ping", "da", "ai", "sudo", "sb", "sum", "speedtest", "yvlu", "whois", "tr"} {
+	for _, name := range []string{"ping", "da", "ai", "sudo", "sb", "sum", "speedtest", "yvlu", "whois", "tr", "sticker"} {
 		registry.Register(&command.Command{Name: name})
 	}
 	registry.SetAliases(map[string]string{"wipe": "da true", "p": "ping", "key": "ai config key"})
@@ -62,6 +62,9 @@ func TestDelegationAllowed(t *testing.T) {
 		".speedtest config": true,
 		// .tr set 改的是你的默认目标语言，不能借；翻译本身可以。
 		".tr hello": true, ".tr en hello": true, ".tr set en": false, ".tr SET en": false,
+		// .sticker 存贴纸、看设置可以借；设默认包、取消默认包只限本人。
+		".sticker": true, ".sticker to my_pack": true, ".sticker TO my_pack": true,
+		".sticker my_pack": false, ".sticker cancel": false, ".sticker help x": false,
 	} {
 		route, ok := registry.Parse(text)
 		if !ok {

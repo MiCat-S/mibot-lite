@@ -61,6 +61,9 @@ var lendable = map[string]lending{
 	"sum": {only: func(first string) bool { return first == "" || kit.IsDigits(first) }},
 	// .speedtest、.speedtest 服务器编号、.speedtest list：测一次速、看服务器列表；help、config 只看说明。
 	"speedtest": {only: speedtestUse},
+	// 回复贴纸发 .sticker 或 .sticker to 包名：把贴纸存进账号的贴纸包；不回复发 .sticker 看设置。
+	// .sticker 包名、.sticker cancel 改的是默认包，只限本人。
+	"sticker": {only: func(first string) bool { return first == "" || first == "to" }},
 }
 
 func speedtestUse(first string) bool {
