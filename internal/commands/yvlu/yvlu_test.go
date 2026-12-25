@@ -7,6 +7,7 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -71,6 +72,61 @@ func TestParseYvlu(t *testing.T) {
 		if options.FakeText != item.fakeText {
 			t.Errorf("%q: fake text %q, want %q", item.text, options.FakeText, item.fakeText)
 		}
+	}
+}
+
+// 外观选项可以写在前面或夹在后面；f 后面全是正文，u 后面紧跟的是用户。
+func TestParseYvluStyles(t *testing.T) {
+	cases := []struct {
+		text       string
+		ok         bool
+		count      int
+		reply      bool
+		format     string
+		background string
+		brand      string
+		hidden     bool
+		scale      int
+		fakeText   string
+		fakeTarget string
+	}{
+		{".yvlu google", true, 1, false, "quote", "", "google", false, 0, "", ""},
+		{".yvlu r 3 google hidden", true, 3, true, "quote", "", "google", true, 0, "", ""},
+		{".yvlu hidden bg #fff r stories 2", true, 2, true, "stories", "#fff", "", true, 0, "", ""},
+		{".yvlu bg 231d2b/372e44 3", true, 3, false, "quote", "#231d2b/#372e44", "", false, 0, "", ""},
+		{".yvlu #abc", true, 1, false, "quote", "#abc", "", false, 0, "", ""},
+		{".yvlu //#335", true, 1, false, "quote", "//#335", "", false, 0, "", ""},
+		{".yvlu png scale 4", true, 1, false, "image", "", "", false, 4, "", ""},
+		{".yvlu twitter f google 说的 hidden", true, 1, false, "quote", "", "twitter", false, 0, "google 说的 hidden", ""},
+		{".yvlu u google 2 blob", true, 2, false, "quote", "", "blob", false, 0, "", "google"},
+		// 不带 # 的三位数是消息数，不是颜色；scale 超出范围、bg 后面不是颜色都算写错。
+		{".yvlu 123", true, 123, false, "quote", "", "", false, 0, "", ""},
+		{".yvlu scale 30", false, 0, false, "", "", "", false, 0, "", ""},
+		{".yvlu bg pink", false, 0, false, "", "", "", false, 0, "", ""},
+		{".yvlu r scale 30", false, 0, false, "", "", "", false, 0, "", ""},
+		{".yvlu 2 bg pink", false, 0, false, "", "", "", false, 0, "", ""},
+	}
+	for _, item := range cases {
+		fields := strings.Fields(item.text)
+		inv := &command.Invocation{Prefix: ".", Command: "yvlu", Args: fields[1:], Text: item.text}
+		options, ok := parseYvlu(inv)
+		if ok != item.ok {
+			t.Errorf("%q: parsed=%v, want %v", item.text, ok, item.ok)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		got := []any{options.Count, options.IncludeReply, options.Format, options.Background, options.EmojiBrand,
+			options.Hidden, options.Scale, options.FakeText, options.FakeTarget}
+		want := []any{item.count, item.reply, item.format, item.background, item.brand, item.hidden, item.scale, item.fakeText, item.fakeTarget}
+		if !slices.Equal(got, want) {
+			t.Errorf("%q:\n got %v\nwant %v", item.text, got, want)
+		}
+	}
+	options, _ := parseYvlu(&command.Invocation{Prefix: ".", Command: "yvlu", Args: []string{"bg", "random"}, Text: ".yvlu bg random"})
+	if !regexp.MustCompile(`^#[0-9a-f]{6}$`).MatchString(options.Background) {
+		t.Errorf("random background %q is not a #rrggbb color", options.Background)
 	}
 }
 

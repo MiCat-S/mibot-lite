@@ -6,8 +6,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
+	"math/rand/v2"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,12 +51,131 @@ type yvluOptions struct {
 	IncludeReply bool
 	// Format 用的是远程服务自己的取值："quote" 渲染成透明贴纸，
 	// "image" 是带背景的卡片，"stories" 是 9:16 的卡片。
-	Format     string
-	FakeText   string
-	FakeEnts   []tg.MessageEntityClass
+	Format   string
+	FakeText string
+	FakeEnts []tg.MessageEntityClass
+	// FakeTarget 是 u、ur 后面写的用户 ID 或用户名，handle 据此查出 FakeSender。
+	FakeTarget string
 	FakeSender tg.InputPeerClass
 	// FakeAuthor 是 FakeSender 的名字等信息，由 fakeAuthor 查好，每条消息都署这个名。
 	FakeAuthor *quoteFrom
+	// 下面是外观选项，空着用默认值：背景色（远程服务的写法，#a、#a/#b 渐变、//#a 自动渐变）、
+	// emoji 风格、是否隐藏头像和昵称、渲染倍数。
+	Background string
+	EmojiBrand string
+	Hidden     bool
+	Scale      int
+}
+
+// 外观选项的默认值。
+const (
+	defaultBackground = "#1b1429"
+	defaultEmojiBrand = "apple"
+	defaultScale      = 2
+	maxScale          = 20
+)
+
+// emojiBrands 是远程服务认得的 emoji 风格。
+var emojiBrands = []string{"apple", "google", "twitter", "joypixels", "blob"}
+
+const (
+	// hexDigits 是一段颜色的十六进制部分：rgb 或 rrggbb。
+	hexDigits = `(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})`
+	// hexColor 是一段颜色，# 可以省略。
+	hexColor = `#?` + hexDigits
+)
+
+var (
+	// boundColor 是 bg 后面的颜色：单色、渐变 色1/色2，或 //色 按这个颜色自动配渐变。
+	boundColor = regexp.MustCompile(`^(?:` + hexColor + `(?:/` + hexColor + `)?|//` + hexColor + `)$`)
+	// looseColor 是不带 bg 单独写的颜色，必须以 # 或 // 开头，免得和消息数混在一起。
+	looseColor = regexp.MustCompile(`^(?:#` + hexDigits + `(?:/` + hexColor + `)?|//` + hexColor + `)$`)
+)
+
+// normalizeColor 给省略了 # 的色值补上 #：远程服务只认带 # 的写法。
+func normalizeColor(value string) string {
+	if strings.EqualFold(value, "random") {
+		return fmt.Sprintf("#%06x", rand.IntN(0x1000000))
+	}
+	if rest, ok := strings.CutPrefix(value, "//"); ok {
+		return "//" + normalizeColor(rest)
+	}
+	parts := strings.Split(value, "/")
+	for index, part := range parts {
+		if !strings.HasPrefix(part, "#") {
+			parts[index] = "#" + part
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+// styleToken 看 tokens[index] 是不是外观选项，是就记进 options，返回用掉了几个词；不是返回 0；
+// 写了 bg、scale 但后面的值不对返回 -1，当作写错了，不悄悄忽略。
+func styleToken(options *yvluOptions, tokens []string, index int) int {
+	word := strings.ToLower(tokens[index])
+	next := ""
+	if index+1 < len(tokens) {
+		next = tokens[index+1]
+	}
+	switch {
+	case slices.Contains(emojiBrands, word):
+		options.EmojiBrand = word
+		return 1
+	case word == "hidden" || word == "hide":
+		options.Hidden = true
+		return 1
+	case word == "bg":
+		if !boundColor.MatchString(next) && !strings.EqualFold(next, "random") {
+			return -1
+		}
+		options.Background = normalizeColor(next)
+		return 2
+	case looseColor.MatchString(tokens[index]):
+		options.Background = normalizeColor(tokens[index])
+		return 1
+	case word == "scale":
+		value, err := strconv.Atoi(next)
+		if err != nil || value < 1 || value > maxScale {
+			return -1
+		}
+		options.Scale = value
+		return 2
+	}
+	return 0
+}
+
+// leadingStyles 读走开头连着写的外观选项，返回读了几个词；有写错的返回 false。
+func leadingStyles(options *yvluOptions, tokens []string) (int, bool) {
+	index := 0
+	for index < len(tokens) {
+		used := styleToken(options, tokens, index)
+		if used < 0 {
+			return index, false
+		}
+		if used == 0 {
+			break
+		}
+		index += used
+	}
+	return index, true
+}
+
+// dropStyles 读走 tokens 里任意位置的外观选项，返回剩下的词；有写错的返回 false。
+func dropStyles(options *yvluOptions, tokens []string) ([]string, bool) {
+	var rest []string
+	for index := 0; index < len(tokens); {
+		used := styleToken(options, tokens, index)
+		if used < 0 {
+			return nil, false
+		}
+		if used > 0 {
+			index += used
+			continue
+		}
+		rest = append(rest, tokens[index])
+		index++
+	}
+	return rest, true
 }
 
 func yvluHelp(prefix string) string {
@@ -60,15 +183,40 @@ func yvluHelp(prefix string) string {
 	return "📝 <b>生成文字语录贴纸</b>\n\n• <code>" + p + "yvlu [消息数]</code> 回复消息生成语录，最多 5 条\n• <code>" + p +
 		"yvlu r [消息数]</code> 包含被引用的内容\n• <code>" + p + "yvlu f 文本</code> 伪造文本（<code>fr</code> 同时包含回复）\n• <code>" + p +
 		"yvlu u 用户 ID|@用户名 [消息数]</code> 伪造发送者（<code>ur</code> 同时包含回复）\n• <code>" + p +
-		"yvlu webp|image|png|stories [消息数]</code> 指定输出格式\n• <code>" + p + "yvlu s</code> 保存回复的贴纸或图片到贴纸包\n• <code>" + p +
-		"yvlu config</code> 查看配置\n• <code>" + p + "yvlu config sticker 贴纸包名</code> 设置贴纸包\n\n图片由远程 quote 服务渲染，需要网络可达。"
+		"yvlu webp|image|png|stories [消息数]</code> 指定输出格式\n• <code>" + p +
+		"yvlu bg #色值|random</code> 换背景色，<code>#色1/#色2</code> 是渐变\n• <code>" + p +
+		"yvlu google|twitter|joypixels|blob|apple</code> 换 emoji 风格\n• <code>" + p +
+		"yvlu hidden</code> 隐藏头像和昵称\n• <code>" + p + "yvlu scale 倍数</code> 渲染倍数，1 到 20\n• <code>" + p +
+		"yvlu s</code> 保存回复的贴纸或图片到贴纸包\n• <code>" + p +
+		"yvlu config</code> 查看配置\n• <code>" + p + "yvlu config sticker 贴纸包名</code> 设置贴纸包\n\n" +
+		"背景色、emoji 风格、hidden、scale 可以和其他参数一起写，比如 <code>" + p + "yvlu r 3 google hidden</code>；" +
+		"伪造文本时写在 f 前面。图片由远程 quote 服务渲染，需要网络可达。"
 }
 
 // parseYvlu 解析参数。参数按位置排列，还有点不规整，
 // 因为这是原插件的用户已经用惯的写法。
+//
+// 外观选项（背景色、emoji 风格、hidden、scale）可以写在最前面，也可以夹在后面；
+// 伪造文本时 f 后面全是正文，选项只能写在 f 前面。u、ur 后面紧跟的用户不当选项看，
+// 所以叫 google 的用户也能伪造。
 func parseYvlu(inv *command.Invocation) (*yvluOptions, bool) {
-	args := inv.Args
 	options := &yvluOptions{Count: 1, Format: "quote"}
+	lead, ok := leadingStyles(options, inv.Args)
+	if !ok {
+		return nil, false
+	}
+	args := inv.Args[lead:]
+	if len(args) > 0 && args[0] != "f" && args[0] != "fr" {
+		keep := 1
+		if (args[0] == "u" || args[0] == "ur") && len(args) > 1 {
+			keep = 2
+		}
+		rest, ok := dropStyles(options, args[keep:])
+		if !ok {
+			return nil, false
+		}
+		args = append(slices.Clip(args[:keep]), rest...)
+	}
 	isFormat := func(value string) bool {
 		switch value {
 		case "webp", "image", "png", "stories":
@@ -92,10 +240,13 @@ func parseYvlu(inv *command.Invocation) (*yvluOptions, bool) {
 		}
 		return parsed
 	}
-	sub := ""
-	if len(args) > 0 {
-		sub = args[0]
+	at := func(index int) string {
+		if index < len(args) {
+			return args[index]
+		}
+		return ""
 	}
+	sub := at(0)
 	switch {
 	case sub == "" || kit.IsDigits(sub):
 		options.Count = count(sub)
@@ -103,18 +254,19 @@ func parseYvlu(inv *command.Invocation) (*yvluOptions, bool) {
 		options.IncludeReply = true
 		if len(args) > 1 && isFormat(args[1]) {
 			options.Format = format(args[1])
-			options.Count = count(inv.Arg(2))
+			options.Count = count(at(2))
 		} else {
-			options.Count = count(inv.Arg(1))
+			options.Count = count(at(1))
 		}
 	case (sub == "u" || sub == "ur") && len(args) > 1:
 		options.IncludeReply = sub == "ur"
-		options.Count = count(inv.Arg(2))
+		options.FakeTarget = args[1]
+		options.Count = count(at(2))
 	case (sub == "f" || sub == "fr") && len(args) > 1:
 		options.IncludeReply = sub == "fr"
 		// 伪造的文本从原始消息里取，这样它自带的格式 entity 能保留
 		// 下来，只是平移到新的偏移位置。
-		options.FakeText = strings.TrimLeftFunc(inv.RawAfter(1), unicode.IsSpace)
+		options.FakeText = strings.TrimLeftFunc(inv.RawAfter(lead+1), unicode.IsSpace)
 		if options.FakeText == "" {
 			return nil, false
 		}
@@ -128,7 +280,7 @@ func parseYvlu(inv *command.Invocation) (*yvluOptions, bool) {
 		}
 	case isFormat(sub):
 		options.Format = format(sub)
-		options.Count = count(inv.Arg(1))
+		options.Count = count(at(1))
 	default:
 		return nil, false
 	}
@@ -389,14 +541,14 @@ func (s *yvluService) handle(ctx context.Context, inv *command.Invocation) error
 	if options.Count > 5 {
 		return kit.Fail("太多了 哒咩")
 	}
-	if sub := strings.ToLower(inv.Arg(0)); sub == "u" || sub == "ur" {
-		peer, err := inv.Client.ResolveTarget(ctx, inv.Arg(1))
+	if target := options.FakeTarget; target != "" {
+		peer, err := inv.Client.ResolveTarget(ctx, target)
 		if err != nil {
-			return kit.Failf("无法获取 %s 的信息，请检查用户 ID 或用户名是否正确", inv.Arg(1))
+			return kit.Failf("无法获取 %s 的信息，请检查用户 ID 或用户名是否正确", target)
 		}
 		author, err := fakeAuthor(ctx, inv, peer)
 		if err != nil {
-			return kit.Failf("无法获取 %s 的信息，请检查用户 ID 或用户名是否正确", inv.Arg(1))
+			return kit.Failf("无法获取 %s 的信息，请检查用户 ID 或用户名是否正确", target)
 		}
 		options.FakeSender, options.FakeAuthor = peer, author
 	}
@@ -600,8 +752,11 @@ func (s *yvluService) build(ctx context.Context, inv *command.Invocation, reply 
 			messages = collected
 		}
 	}
-	payload := &quotePayload{Type: options.Format, Format: "webp", BackgroundColor: "#1b1429",
-		Width: 512, Height: 768, Scale: 2, EmojiBrand: "apple"}
+	payload := &quotePayload{Type: options.Format, Format: "webp", BackgroundColor: kit.OrDefault(options.Background, defaultBackground),
+		Width: 512, Height: 768, Scale: defaultScale, EmojiBrand: kit.OrDefault(options.EmojiBrand, defaultEmojiBrand)}
+	if options.Scale > 0 {
+		payload.Scale = options.Scale
+	}
 	if options.Format != "quote" {
 		payload.Format = "png"
 	}
@@ -619,7 +774,8 @@ func (s *yvluService) build(ctx context.Context, inv *command.Invocation, reply 
 		if err != nil {
 			return nil, err
 		}
-		show := author.ID != previous
+		// hidden 时每条都当作同一个人接着说，不画头像和昵称。
+		show := author.ID != previous && !options.Hidden
 		previous = author.ID
 		if show {
 			photo, cached := avatars[author.ID]
@@ -659,7 +815,8 @@ func (s *yvluService) build(ctx context.Context, inv *command.Invocation, reply 
 		// 头衔属于作者，和原插件一样照样显示。
 		if !fake {
 			s.describeMedia(ctx, inv, message, &item)
-			if label := forwardLabel(inv, message); label != nil {
+			// hidden 时转发来源也不显示：转发的消息署的就是原作者，标签里会露出名字。
+			if label := forwardLabel(inv, message); label != nil && !options.Hidden {
 				item.Forward = label
 			}
 		}

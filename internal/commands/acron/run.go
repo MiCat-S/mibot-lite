@@ -17,9 +17,8 @@ import (
 	"github.com/MiCat-S/mibot-lite/internal/commands/kit"
 )
 
-// cronParser 和 .sum 的设置一样（robfig/cron，六段时第一段是秒）。V2 只收六段，
-// 段数在 parseCron 里先挡掉，所以五段和 @daily 这类写法进不来。
-var cronParser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+// 六段都必填。否则「TZ=… 五段 Cron」也会被当成六段，绕过任务的北京时间设置。
+var cronParser = cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
 // parseCron 解析六段 Cron（秒 分 时 日 月 星期）。
 func parseCron(expression string) (cron.Schedule, error) {
@@ -110,9 +109,9 @@ var runTimeout = 10 * time.Minute
 func (s *service) start(ctx context.Context, client *bot.Client) {
 	s.mu.Lock()
 	s.client, s.ctx = client, ctx
-	s.mu.Unlock()
 	st, err := s.read()
 	if err != nil {
+		s.mu.Unlock()
 		s.log.Error("acron.load_failed", "error", err.Error())
 		return
 	}
@@ -125,30 +124,22 @@ func (s *service) start(ctx context.Context, client *bot.Client) {
 			s.log.Error("acron.invalid_cron", "task", t.ID, "cron", t.Cron)
 			continue
 		}
-		s.schedule(t.ID, schedule)
+		s.scheduleLocked(t.ID, schedule)
 	}
+	s.mu.Unlock()
 	s.cron.Start()
 	<-ctx.Done()
 	s.cron.Stop()
 }
 
-// schedule 把任务挂到调度器上，已经挂着的不重复挂。触发时按 ID 重新读任务，
-// 这样关闭、删除之后即使还有一次触发在路上，也不会照旧执行。
-func (s *service) schedule(id string, schedule cron.Schedule) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.entries[id]; exists {
-		return
-	}
-	s.entries[id] = s.cron.Schedule(schedule, cron.FuncJob(func() { s.fire(id) }))
-}
-
-func (s *service) unschedule(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// scheduleLocked 与任务文件同步更新调度，传 nil 移除。调用时持有 s.mu。
+func (s *service) scheduleLocked(id string, schedule cron.Schedule) {
 	if entry, ok := s.entries[id]; ok {
 		s.cron.Remove(entry)
 		delete(s.entries, id)
+	}
+	if schedule != nil {
+		s.entries[id] = s.cron.Schedule(schedule, cron.FuncJob(func() { s.fire(id) }))
 	}
 }
 
@@ -198,77 +189,144 @@ func (s *service) execute(ctx context.Context, client *bot.Client, id string) {
 		return
 	}
 	t := st.Tasks[index]
-	if t.Delivery == deliveryPrepared {
-		s.log.Warn("acron.skipped_unconfirmed", "task", id)
-		kit.Warn(s.a, "acron.save_failed", s.updateTask(id, func(t *task) {
-			t.Delivery = deliveryPending
-			t.LastError = "上次执行没等到结果进程就停了，这次跳过，免得重复"
-		}))
-		return
-	}
-	// 先记下「开始了」再动手：记不下来就不执行，否则中途停掉后分辨不出做没做过。
-	if err := s.updateTask(id, func(t *task) { t.Delivery = deliveryPrepared }); err != nil {
-		s.log.Error("acron.save_failed", "task", id, "error", err.Error())
-		return
-	}
-	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
-	result, chatID, err := s.run(runCtx, client, t)
-	cancel()
-	now := millis(time.Now())
-	kit.Warn(s.a, "acron.save_failed", s.updateTask(id, func(t *task) {
-		if chatID != "" && !t.ResolvedPeer {
-			t.ChatID, t.ResolvedPeer = chatID, true
+	var record runRecord
+	var chatID string
+	// 收集任务在转发前一起存进度和 prepared。重启后进度已经挡住重发，不用再空等一轮。
+	skip := t.Delivery == deliveryPrepared && t.Type != "collect"
+	if skip {
+		err = kit.Fail("上次执行没等到结果进程就停了，这次跳过，免得重复")
+	} else {
+		if t.Type != "collect" {
+			if err := s.updateTask(id, func(t *task) { t.Delivery = deliveryPrepared }); err != nil {
+				s.log.Error("acron.save_failed", "task", id, "error", err.Error())
+				return
+			}
 		}
-		t.LastRunAt = now
-		if err != nil {
-			t.LastResult, t.LastError, t.Delivery = "", failureReason(err), deliveryPending
-			return
+		runCtx, cancel := context.WithTimeout(ctx, runTimeout)
+		var peer tg.InputPeerClass
+		peer, chatID, err = target(runCtx, client, t)
+		if err == nil {
+			if t.Type == "collect" {
+				record.Result, record.IDs, err = s.collect(runCtx, client, &t, peer)
+			} else {
+				record.Result, err = s.run(runCtx, client, t, peer)
+			}
 		}
-		t.LastResult, t.LastError, t.Delivery = result, "", deliverySent
-	}))
+		cancel()
+	}
+	record.Time = millis(time.Now())
 	if err != nil {
+		record.Error = failureReason(err)
 		s.log.Warn("acron.failed", "task", id, "type", t.Type, "error", err.Error())
-		return
+	} else {
+		s.log.Info("acron.done", "task", id, "type", t.Type, "result", record.Result)
 	}
-	s.log.Info("acron.done", "task", id, "type", t.Type, "result", result)
+	if t.Type == "collect" && t.Delivery == deliveryPrepared {
+		s.log.Warn("acron.collect_interrupted", "task", id, "source_ids", t.PendingIDs)
+		warning := "上次执行中断，可能有一批没转发"
+		if len(t.PendingIDs) > 0 {
+			warning += "（源消息 ID：" + messageIDs(t.PendingIDs) + "）"
+		}
+		if err != nil {
+			record.Error = warning + "。本次：" + record.Error
+		} else {
+			record.Result = warning + "。本次：" + record.Result
+		}
+	}
+	var receiptTo string
+	kit.Warn(s.a, "acron.save_failed", s.updateTask(id, func(current *task) {
+		if chatID != "" && !current.ResolvedPeer {
+			current.ChatID, current.ResolvedPeer = chatID, true
+		}
+		if !skip {
+			current.LastRunAt = record.Time
+		}
+		current.LastResult, current.LastError = record.Result, record.Error
+		current.Delivery = deliverySent
+		if err != nil {
+			current.Delivery = deliveryPending
+		}
+		if current.Type == "collect" {
+			current.LastSeenID, current.PendingIDs = t.LastSeenID, nil
+			current.History = append(current.History, record)
+			current.History = current.History[max(0, len(current.History)-20):]
+		}
+		receiptTo = current.ReceiptTo
+	}))
+	if receiptTo != "" {
+		if err := sendReceipt(ctx, client, receiptTo, t, record); err != nil {
+			s.log.Warn("acron.receipt_failed", "task", id, "error", err.Error())
+		}
+	}
+}
+
+func sendReceipt(ctx context.Context, client *bot.Client, to string, t task, record runRecord) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	peer, err := client.ResolveTarget(ctx, to)
+	if err != nil {
+		return err
+	}
+	at, _ := parseMillis(record.Time)
+	lines := []string{"⏰ <b>定时任务回执</b> · " + command.Code(t.ID) + " · " + command.Escape(typeLabel(t.Type)),
+		"对话：" + command.Code(t.Chat), "时间：" + formatTime(at)}
+	if record.Result != "" {
+		lines = append(lines, "结果："+command.Escape(record.Result))
+	}
+	if record.Error != "" {
+		lines = append(lines, "错误："+command.Escape(record.Error))
+	}
+	if len(record.IDs) > 0 {
+		lines = append(lines, "源消息 ID："+command.Code(messageIDs(record.IDs)))
+	}
+	_, err = client.SendHTML(ctx, peer, strings.Join(lines, "\n"), bot.SendOptions{})
+	return err
+}
+
+func messageIDs(ids []int) string {
+	values := make([]string, len(ids))
+	for i, id := range ids {
+		values[i] = strconv.Itoa(id)
+	}
+	return strings.Join(values, ", ")
 }
 
 // failureReason 是记进任务、在列表里显示的失败原因：不带 URL 和原始英文错误。
 func failureReason(err error) string {
-	if errors.Is(err, context.Canceled) {
+	if _, explained := kit.IsUserError(err); !explained && errors.Is(err, context.Canceled) {
 		return "服务停了，没执行完"
 	}
 	return command.Brief(err)
 }
 
-// target 找到任务要发往的对话：先用解析好的 ChatID（查缓存，不联网），不行再按用户写的
-// 解析一次。返回的第二项是对话的带标记 ID，第一次解析出来时要记进任务。
+// target 已经解析过的用户名不能跟着改指向，免得发给另一个人。
 func target(ctx context.Context, client *bot.Client, t task) (tg.InputPeerClass, string, error) {
-	if t.ChatID != "" {
-		if peer, err := client.InputPeerFromChatID(t.ChatID); err == nil {
-			return peer, t.ChatID, nil
+	peer, id, err := resolveChat(ctx, client, t.Chat, t.ChatID)
+	if err == nil && t.ResolvedPeer && t.ChatID != "" && id != t.ChatID {
+		return nil, "", kit.Failf("目标已指向另一个对话，请用 edit %s target 修改目标", t.ID)
+	}
+	return peer, id, err
+}
+
+// resolveChat 先用带标记 ID 查缓存，不行再按用户写的对话解析一次。
+func resolveChat(ctx context.Context, client *bot.Client, chat, cachedID string) (tg.InputPeerClass, string, error) {
+	if cachedID != "" {
+		if peer, err := client.InputPeerFromChatID(cachedID); err == nil {
+			return peer, cachedID, nil
 		}
 	}
-	if strings.TrimSpace(t.Chat) == "" {
+	if strings.TrimSpace(chat) == "" {
 		return nil, "", kit.Fail("任务里没有对话")
 	}
-	peer, err := client.ResolveTarget(ctx, t.Chat)
+	peer, err := client.ResolveTarget(ctx, chat)
 	if err != nil {
-		return nil, "", kit.FailWith("找不到对话 "+t.Chat, err)
+		return nil, "", kit.FailWith("找不到对话 "+chat, err)
 	}
-	chatID := bot.PeerID(peerOf(peer, client.SelfID()))
-	if t.ResolvedPeer && t.ChatID != "" && t.ChatID != chatID {
-		return nil, "", kit.Fail("目标已指向另一个对话，请重新添加任务")
-	}
-	return peer, chatID, nil
+	return peer, bot.PeerID(peerOf(peer, client.SelfID())), nil
 }
 
 // run 做任务的那件事，返回记进列表的结果。
-func (s *service) run(ctx context.Context, client *bot.Client, t task) (string, string, error) {
-	peer, chatID, err := target(ctx, client, t)
-	if err != nil {
-		return "", "", err
-	}
+func (s *service) run(ctx context.Context, client *bot.Client, t task, peer tg.InputPeerClass) (string, error) {
 	// 用户存下的文字、命令和要复制的内容原样发出去，不给里面的 IP 打码。
 	verbatim := bot.WithoutIPPrivacy(ctx)
 	replyTo := messageID(t.ReplyTo)
@@ -277,60 +335,59 @@ func (s *service) run(ctx context.Context, client *bot.Client, t task) (string, 
 		entities := inputEntities(client.Peers(), decodeEntities(t.Entities))
 		// teleproto 发消息默认带链接预览，V2 存下的文字发出去也有预览。
 		if _, err := client.SendPlain(verbatim, peer, t.Message, entities, bot.SendOptions{ReplyTo: replyTo, LinkPreview: true}); err != nil {
-			return "", chatID, err
+			return "", err
 		}
-		return "已发送 1 条消息", chatID, nil
+		return "已发送 1 条消息", nil
 	case "cmd":
-		result, err := s.runCommand(ctx, client, peer, t.Message, replyTo)
-		return result, chatID, err
+		return s.runCommand(ctx, client, peer, t.Message, replyTo)
 	case "copy":
 		if err := copyMessage(verbatim, client, t, peer, replyTo); err != nil {
-			return "", chatID, err
+			return "", err
 		}
-		return "已复制发送 1 条消息", chatID, nil
+		return "已复制发送 1 条消息", nil
 	case "forward":
 		from, id, err := source(client, t)
 		if err != nil {
-			return "", chatID, err
+			return "", err
 		}
 		if err := client.ForwardToTopic(ctx, from, peer, []int{id}, replyTo); err != nil {
-			return "", chatID, err
+			return "", err
 		}
-		return "已转发 1 条消息", chatID, nil
+		return "已转发 1 条消息", nil
 	case "del":
 		id := messageID(t.MsgID)
 		if id == 0 {
-			return "", chatID, kit.Fail("消息 ID 无效")
+			return "", kit.Fail("消息 ID 无效")
 		}
 		if err := client.Delete(ctx, peer, []int{id}); err != nil {
-			return "", chatID, err
+			return "", err
 		}
 		// 删不存在的消息 Telegram 也不报错，所以说「尝试」，同 V2。
-		return "已尝试删除消息 " + t.MsgID, chatID, nil
+		return "已尝试删除消息 " + t.MsgID, nil
 	case "del_re":
 		deleted, err := deleteMatching(ctx, client, peer, t)
 		if err != nil {
-			return "", chatID, err
+			return "", err
 		}
-		return "匹配并删除 " + strconv.Itoa(deleted) + " 条", chatID, nil
+		return "匹配并删除 " + strconv.Itoa(deleted) + " 条", nil
 	case "pin", "unpin":
 		id := messageID(t.MsgID)
 		if id == 0 {
-			return "", chatID, kit.Fail("消息 ID 无效")
+			return "", kit.Fail("消息 ID 无效")
 		}
 		request := &tg.MessagesUpdatePinnedMessageRequest{Peer: peer, ID: id, Unpin: t.Type == "unpin"}
 		if t.Type == "pin" {
 			request.Silent, request.PmOneside = !t.Notify, t.PmOneSide
 		}
 		if _, err := client.API().MessagesUpdatePinnedMessage(ctx, request); err != nil {
-			return "", chatID, err
+			return "", err
 		}
 		if t.Type == "unpin" {
-			return "已取消置顶消息 " + t.MsgID, chatID, nil
+			return "已取消置顶消息 " + t.MsgID, nil
 		}
-		return "已置顶消息 " + t.MsgID, chatID, nil
+		return "已置顶消息 " + t.MsgID, nil
 	}
-	return "", chatID, kit.Failf("不认识的任务类型 %s", t.Type)
+	return "", kit.Failf("不认识的任务类型 %s", t.Type)
 }
 
 // runCommand 把命令发到对话，再交给命令注册表执行。

@@ -37,9 +37,29 @@ func TestEstimateCreation(t *testing.T) {
 	}
 }
 
+func TestActiveUsernames(t *testing.T) {
+	entries := []tg.Username{
+		{Username: "old"}, {Username: "Cat", Active: true}, {Username: "extra", Active: true},
+		{Username: "EXTRA", Active: true}, {Username: "third", Active: true},
+	}
+	for _, primary := range []string{"cat", ""} {
+		names := activeUsernames(primary, entries)
+		if strings.ToLower(strings.Join(names, ",")) != "cat,extra,third" {
+			t.Fatalf("用户名列表不对：%q", names)
+		}
+		for _, kind := range []string{"user", "channel"} {
+			card := renderIDs(&entityInfo{kind: kind, id: 1234, usernames: names}, time.Time{}, time.Now())
+			if !strings.Contains(card, "@extra") || !strings.Contains(card, "@third") ||
+				!strings.Contains(card, "https://t.me/"+names[0]) || strings.Contains(card, "t.me/extra") {
+				t.Fatalf("卡片用户名或链接不对：%s", card)
+			}
+		}
+	}
+}
+
 func TestRenderIDs(t *testing.T) {
 	now := time.Date(2026, 9, 23, 0, 0, 0, 0, time.UTC)
-	user := renderIDs(&entityInfo{kind: "user", id: 215959394, name: "Cat", username: "cat", dc: 5, common: 3,
+	user := renderIDs(&entityInfo{kind: "user", id: 215959394, name: "Cat", usernames: []string{"cat"}, dc: 5, common: 3,
 		flags: []string{"⭐ Premium"}}, time.Date(2024, 1, 2, 3, 4, 0, 0, time.Local), now)
 	for _, wanted := range []string{"215959394", "@cat", "DC5（新加坡）", "2024-01-02 03:04", "tg://user?id=215959394", "t.me/cat", "⭐ Premium"} {
 		if !strings.Contains(user, wanted) {

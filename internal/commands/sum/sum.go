@@ -30,6 +30,9 @@ import (
 // （aiConfig.aiMigrated，任务的 aiProvider 改成 ai 的标签），这种数据走 ai 的
 // 统一配置；sum 自己仍有服务商时优先用自己的。
 
+// Anthropic 的思考内容和摘要正文共用 max_tokens。
+const anthropicSummaryTokens = 8192
+
 type sumProvider struct {
 	Name    string `json:"name"`
 	BaseURL string `json:"base_url"`
@@ -326,7 +329,7 @@ func sumCallAI(ctx context.Context, tag string, provider sumProvider, messages, 
 		case "anthropic":
 			format = "anthropic"
 			endpoint = "messages"
-			data = map[string]any{"model": provider.Model, "max_tokens": 2000, "messages": []any{map[string]any{"role": "user", "content": input}}}
+			data = map[string]any{"model": provider.Model, "max_tokens": anthropicSummaryTokens, "messages": []any{map[string]any{"role": "user", "content": input}}}
 		default:
 			format = "openai"
 			if protocol == "responses" {
@@ -450,7 +453,8 @@ func (b sumBackend) call(ctx context.Context, db sumDB, messages, prompt string)
 		}
 		return sumCallAI(ctx, b.name, *b.own, messages, prompt, reasoning, tier, timeout)
 	}
-	return b.models.Chat(ctx, ai.ChatRequest{Tag: b.aiTag, Text: messages, SystemPrompt: prompt, MaxOutputTokens: 2000, FallbackToChat: true, MinTimeout: timeout})
+	return b.models.Chat(ctx, ai.ChatRequest{Tag: b.aiTag, Text: messages, SystemPrompt: prompt, MaxOutputTokens: 2000,
+		AnthropicMaxOutputTokens: anthropicSummaryTokens, FallbackToChat: true, MinTimeout: timeout})
 }
 
 type sumService struct {
@@ -712,7 +716,7 @@ func sumHelp(prefix string) string {
 		"• " + code(" reorder") + " 按当前顺序重新编号\n• " + code(" debug [数量]") + " 预览发给 AI 的文本\n\n" +
 		"<b>AI 配置</b>\n• " + code(" config list") + "\n• " + code(" config add 名称 BaseURL API_KEY 模型 [auto|chat|responses|gemini|anthropic]") + "\n• " + code(" config set default 名称") + "\n• " +
 		code(" config set 名称 model|url|key|type 值") + "\n• " + code(" config set preview|spoiler|reply on|off") + "\n• " + code(" config set push 目标") + "\n• " + code(" config set timeout 秒数") + " / " + code(" config set maxoutput 字符数") + "\n• " +
-		code(" config set reasoning|service 值") + "\n• " + code(" config set prompt 内容|reset|show") + "\n• " + code(" config del 名称") + "\n\n没有 sum 自己的 AI 配置时，使用 ai 命令的聊天模型。"
+		code(" config set reasoning|service 值") + "\n• " + code(" config set prompt 内容|reset|show") + "\n• " + code(" config del 名称") + "\n\n没有 sum 自己的 AI 配置时，使用 ai 命令的聊天模型。Anthropic 接口的思考和正文合计最多 8192 个 token，maxoutput 只限制显示的字数。思考时间较长导致超时时，可用 " + code(" config set timeout 180") + " 把等待时间调到 180 秒。"
 }
 
 // Register 注册 .sum 及其定时任务。

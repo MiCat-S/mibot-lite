@@ -14,11 +14,8 @@ import (
 	"github.com/MiCat-S/mibot-lite/internal/command"
 )
 
-// taskTypes 是 V2 的八种任务，顺序也照 V2。
-var taskTypes = []string{"send", "copy", "forward", "del", "del_re", "pin", "unpin", "cmd"}
-
 var typeLabels = map[string]string{
-	"send": "发送", "cmd": "命令", "copy": "复制", "forward": "转发",
+	"send": "发送", "cmd": "命令", "copy": "复制", "forward": "转发", "collect": "收集",
 	"del": "删除", "del_re": "正则删除", "pin": "置顶", "unpin": "取消置顶",
 }
 
@@ -35,8 +32,7 @@ const (
 )
 
 // task 是一个定时任务。字段名和取值照 MiBox V2 的 assets/acron/acron_config.json：
-// 编号、时间戳（毫秒）、消息 ID、条数都存成字符串，--import-mibox 原样搬过来就能用，
-// 这边写出去的 V2 也读得回。
+// 原有的编号、时间戳（毫秒）、消息 ID、条数都存成字符串，--import-mibox 原样搬过来就能用。
 type task struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
@@ -69,15 +65,32 @@ type task struct {
 	Notify     bool   `json:"notify,omitempty"`
 	PmOneSide  bool   `json:"pmOneSide,omitempty"`
 	// Delivery 见 deliveryPrepared：启动后看到 prepared，说明上次执行到一半进程没了，
-	// 那次到底生效没有不知道，下一次就跳过，免得重复发、重复删。
-	Delivery string `json:"delivery,omitempty"`
+	// 收集任务按已存的进度继续，别的任务跳过一次，免得重复发、重复删。
+	Delivery  string `json:"delivery,omitempty"`
+	ReceiptTo string `json:"receiptTo,omitempty"`
+	// collect 只收集 LastSeenID 之后的新消息。来源 ID 和进度一起变更。
+	SourceChat   string      `json:"sourceChat,omitempty"`
+	SourceChatID string      `json:"sourceChatId,omitempty"`
+	Sender       string      `json:"sender,omitempty"`
+	MaxCount     int         `json:"maxCount,omitempty"`
+	LastSeenID   string      `json:"lastSeenId,omitempty"`
+	PendingIDs   []int       `json:"pendingIds,omitempty"`
+	History      []runRecord `json:"history,omitempty"`
+}
+
+type runRecord struct {
+	Time   string `json:"time"`
+	IDs    []int  `json:"ids,omitempty"`
+	Result string `json:"result,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 // state 是整个数据文件 data/acron.json。
 type state struct {
-	SchemaVersion int    `json:"schemaVersion"`
-	Seq           string `json:"seq"`
-	Tasks         []task `json:"tasks"`
+	SchemaVersion    int    `json:"schemaVersion"`
+	Seq              string `json:"seq"`
+	Tasks            []task `json:"tasks"`
+	DefaultReceiptTo string `json:"defaultReceiptTo,omitempty"`
 }
 
 func defaults() state { return state{SchemaVersion: 1, Seq: "0", Tasks: []task{}} }
@@ -182,18 +195,7 @@ func messageID(value string) int {
 
 // splitTarget 拆开「对话|消息 ID」，竖线也可以是全角的，同 V2。
 func splitTarget(value string) (chat, replyTo string) {
-	var parts []string
-	for _, part := range strings.FieldsFunc(value, func(r rune) bool { return r == '|' || r == '｜' }) {
-		if part = strings.TrimSpace(part); part != "" {
-			parts = append(parts, part)
-		}
-	}
-	if len(parts) > 0 {
-		chat = parts[0]
-	}
-	if len(parts) > 1 {
-		replyTo = parts[1]
-	}
+	chat, replyTo, _ = strings.Cut(strings.ReplaceAll(value, "｜", "|"), "|")
 	return chat, replyTo
 }
 
@@ -241,6 +243,8 @@ func copyCommand(t task, prefix string) string {
 	switch t.Type {
 	case "send", "copy", "forward":
 		return head + reply + remark
+	case "collect":
+		return head + reply + " " + t.SourceChat + " " + t.Sender + " " + strconv.Itoa(t.MaxCount) + remark
 	case "cmd":
 		return head + reply + remark + "\n" + t.Message
 	case "del", "unpin":

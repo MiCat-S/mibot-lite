@@ -78,6 +78,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 | `.tr [语言] 文本` | 谷歌翻译，不用配置 | 部分 |
 | `.gt [en] 文本` | AI 翻译 | ✓ |
 | `.whois 域名` | 域名注册信息，支持批量 | 部分 |
+| `.domain` | 免费域名续期提醒：记下到期日，到了可续期时每天提醒 | |
 | `.ip [IP\|域名]` | IP 的位置与运营商 | ✓ |
 | `.dig 域名 [类型] [@服务器]` | DNS 记录，附 IP 归属地与 AS | ✓ |
 | `.bgp [dns] [IP\|前缀\|AS]` | IP、前缀或 AS 的 BGP 路由：起源、上游与反向解析 | ✓ |
@@ -85,7 +86,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 | `.b64encode` `.b64decode` `.urlencode` `.urldecode` `.encode` | Base64、URL 编码与解码 | ✓ |
 | `.subinfo [txt] 订阅链接` `.cha` | 订阅的节点、协议、地区与流量到期，后者是简要版 | |
 | `.bin 卡号前 6–8 位` | 卡头对应的发卡行 | ✓ |
-| `.ids` `.dc` | 用户或对话的资料、所在数据中心 | ✓ |
+| `.ids` `.dc` | 用户或对话的资料、全部启用的用户名及所在数据中心 | ✓ |
 | `.speedtest` `.st` | 服务器测速（Ookla 官方 CLI） | 部分 |
 
 **AI**
@@ -93,7 +94,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 | 命令 | 作用 | 可借 |
 |---|---|---|
 | `.ai [search] 问题` | AI 对话与联网搜索 | 部分 |
-| `.sum [数量]` | 群消息摘要，也能设定时任务 | 部分 |
+| `.sum [数量]` | 群消息摘要，可定时执行。使用 Anthropic 接口时，思考和正文合计上限为 8192 个 token | 部分 |
 | `.checkapi [check\|speed\|compare] 标签` | 检测 AI 命令里配置的 API：模型、测试提问、测速与对比 | |
 
 在 Telegram 收藏夹里配置 OpenAI 或兼容网关。把下面的地址、Key 和模型 ID 换成服务商提供的值，每行单独发送。
@@ -122,8 +123,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 | `.save 链接` | 保存或转发消息，禁止转发的也行 | |
 | `.dme 数量` | 删除自己的消息，也可以设触发词：别人发出时自动删 | |
 | `.da` | 批量删除群消息 | |
-| `.acron 类型 Cron 对话` | 按带秒的六段 Cron 定时发送、复制、转发、删除、置顶消息或执行命令 | |
+| `.acron 类型 Cron 对话` | 按带秒的六段 Cron 定时发送、复制、转发、收集、删除、置顶消息或执行命令 | |
 | `.trace [表情…]` | 追踪指定用户或关键词，自动给他们的消息点表情 | |
+
+定时任务按北京时间执行。`.acron ls all 2` 查看全部任务的第 2 页，每页 10 个。
+`.acron edit 1 2 time 08:30 09:00` 把任务 1 和 2 分别改到每天 8:30 和 9:00。
+`on`、`off`、`rm` 也能一次写多个 ID，删除后其余任务的编号不变。
+回执默认关闭。`.acron setreceipt all me` 把现有和新任务的回执发到收藏夹，`.acron setreceipt 2 off` 单独关闭任务 2 的回执。
+
+`.acron collect 0 0 8 * * * me @source @alice,@bob 5` 每天早上 8 点从 `@source` 向收藏夹转发最多 5 条新消息。
+从添加或更换来源后开始算，每次只看最近 100 条，按从旧到新转发，没凑满也不重复发。
+最多指定 5 个发送者，只收最近 24 小时的消息。把发送者换成 `*` 就收普通用户的消息，不限 24 小时。
+来源很活跃时，超出扫描范围的消息可能漏掉。更多用法见 `.help acron`。
 
 **群管理**
 
@@ -143,6 +154,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 |---|---|---|
 | `.acn` `.autochangename` | 按时间、天气自动改昵称 | |
 | `.checkin` | 每天定时向机器人签到，可以点回调按钮，发汇总 | |
+| `.autoextend` | 盯着机器人的到期通知，关机前自动点「延长」按钮 | |
 | `.sudo` `.sure` | 把命令借给名单里的人，见下文 | |
 
 ### 借用账号：.sudo 和 .sure

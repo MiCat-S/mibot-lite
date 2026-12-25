@@ -158,15 +158,15 @@ func lookupDC(ctx context.Context, inv *command.Invocation, fallback tg.InputPee
 
 // entityInfo 是 .ids 和 .dc 需要的某个对象的信息。
 type entityInfo struct {
-	kind     string // 取值 user、channel、supergroup、group
-	id       int64
-	name     string
-	username string
-	dc       int
-	about    string
-	common   int
-	members  int
-	flags    []string
+	kind      string // 取值 user、channel、supergroup、group
+	id        int64
+	name      string
+	usernames []string
+	dc        int
+	about     string
+	common    int
+	members   int
+	flags     []string
 	// unknown 为真时账号没见过这个用户，只知道 ID：DC 和共同群组都查不到。
 	unknown bool
 }
@@ -187,7 +187,7 @@ func fetchEntity(ctx context.Context, client *bot.Client, peer tg.InputPeerClass
 			}
 			info.id = value.ID
 			info.name = strings.TrimSpace(value.FirstName + " " + value.LastName)
-			info.username = primaryUsername(value.Username, value.Usernames)
+			info.usernames = activeUsernames(value.Username, value.Usernames)
 			if photo, ok := value.Photo.(*tg.UserProfilePhoto); ok {
 				info.dc = photo.DCID
 			}
@@ -225,7 +225,7 @@ func fetchEntity(ctx context.Context, client *bot.Client, peer tg.InputPeerClass
 			}
 			info.id = value.ID
 			info.name = value.Title
-			info.username = primaryUsername(value.Username, value.Usernames)
+			info.usernames = activeUsernames(value.Username, value.Usernames)
 			if value.Megagroup {
 				info.kind = "supergroup"
 			}
@@ -264,18 +264,24 @@ func fetchEntity(ctx context.Context, client *bot.Client, peer tg.InputPeerClass
 	return nil, kit.Fail("这种对象查不了")
 }
 
-// primaryUsername 优先取可编辑的普通用户名；没有的话，取第一个启用中的
-// 附加用户名（比如在 Fragment 上买的那种）。
-func primaryUsername(username string, usernames []tg.Username) string {
-	if username != "" {
-		return username
-	}
-	for _, candidate := range usernames {
-		if candidate.Active {
-			return candidate.Username
+// activeUsernames 把普通用户名放在第一位，跳转链接仍用它。附加用户名只列启用的。
+func activeUsernames(primary string, usernames []tg.Username) []string {
+	var names []string
+	seen := make(map[string]bool)
+	add := func(name string) {
+		key := strings.ToLower(name)
+		if name != "" && !seen[key] {
+			names = append(names, name)
+			seen[key] = true
 		}
 	}
-	return ""
+	add(primary)
+	for _, candidate := range usernames {
+		if candidate.Active {
+			add(candidate.Username)
+		}
+	}
+	return names
 }
 
 // joinedAt 读取用户加入命令所在超级群的时间。
@@ -310,14 +316,15 @@ func joinedAt(ctx context.Context, inv *command.Invocation, user tg.InputPeerCla
 
 func renderIDs(info *entityInfo, joined time.Time, now time.Time) string {
 	idText := strconv.FormatInt(info.id, 10)
-	username := "无"
-	if info.username != "" {
-		username = "@" + info.username
+	var names []string
+	for _, name := range info.usernames {
+		names = append(names, command.Code("@"+name))
 	}
+	usernames := kit.OrDefault(strings.Join(names, "、"), "无")
 	var lines []string
 	if info.kind == "user" {
 		lines = append(lines, "👤 <b>"+command.Escape(info.name)+"</b>", "",
-			"• 用户名："+command.Code(username),
+			"• 用户名："+usernames,
 			"• ID："+command.Code(idText),
 			"• 注册时间："+command.Code("约 "+estimateCreation(info.id, now).Format("2006 年 1 月"))+" <i>按 ID 估算，误差约两个月</i>")
 		if !joined.IsZero() {
@@ -338,7 +345,7 @@ func renderIDs(info *entityInfo, joined time.Time, now time.Time) string {
 		}
 		lines = append(lines, "📢 <b>"+command.Escape(info.name)+"</b>", "",
 			"• 类型："+kind,
-			"• 用户名："+command.Code(username),
+			"• 用户名："+usernames,
 			"• ID："+command.Code(fullID))
 		if info.members > 0 {
 			lines = append(lines, "• 成员："+command.Code(strconv.Itoa(info.members)))
@@ -358,8 +365,9 @@ func renderIDs(info *entityInfo, joined time.Time, now time.Time) string {
 	if info.kind == "user" {
 		links = append(links, `<a href="tg://user?id=`+idText+`">用户资料</a>`, `<a href="tg://openmessage?user_id=`+idText+`">打开对话</a>`)
 	}
-	if info.username != "" {
-		links = append(links, `<a href="https://t.me/`+command.Escape(info.username)+`">t.me/`+command.Escape(info.username)+`</a>`)
+	if len(info.usernames) > 0 {
+		first := command.Escape(info.usernames[0])
+		links = append(links, `<a href="https://t.me/`+first+`">t.me/`+first+`</a>`)
 	}
 	if len(links) > 0 {
 		lines = append(lines, "", "<b>链接</b>", strings.Join(links, " · "))
@@ -375,7 +383,7 @@ func idsHelp(prefix string) string {
 	return "🆔 <b>用户信息</b>\n\n" +
 		"• <code>" + p + "ids</code> 自己\n• <code>" + p + "ids @用户名</code> 或 <code>" + p + "ids 用户 ID</code>，也可以在命令后提及对方\n" +
 		"• 回复某人的消息发 <code>" + p + "ids</code>\n\n" +
-		"显示 ID、用户名、估算的注册时间、所在 DC、共同群组数、简介和跳转链接；在超级群里还会显示入群时间。频道和群也能查。\n\n" +
+		"显示 ID、所有启用的用户名、估算的注册时间、所在 DC、共同群组数、简介和跳转链接；在超级群里还会显示入群时间。频道和群也能查。\n\n" +
 		"注册时间是按 ID 估算的，Telegram 不公开真实时间。"
 }
 

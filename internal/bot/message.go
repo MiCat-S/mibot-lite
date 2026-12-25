@@ -67,6 +67,20 @@ func PeerID(peer tg.PeerClass) string {
 	return ""
 }
 
+// InputPeerID 是 input peer 对应的带标记 id，写法和 PeerID 一样；自己（InputPeerSelf）和认不出的返回空。
+// 解析过的对话记成它，之后不必再按用户名查：用户名会换主人，id 不会。
+func InputPeerID(peer tg.InputPeerClass) string {
+	switch value := peer.(type) {
+	case *tg.InputPeerUser:
+		return PeerID(&tg.PeerUser{UserID: value.UserID})
+	case *tg.InputPeerChat:
+		return PeerID(&tg.PeerChat{ChatID: value.ChatID})
+	case *tg.InputPeerChannel:
+		return PeerID(&tg.PeerChannel{ChannelID: value.ChannelID})
+	}
+	return ""
+}
+
 // PeerFromID 是 PeerID 的逆操作。
 func PeerFromID(id string) (tg.PeerClass, bool) {
 	if id == "" {

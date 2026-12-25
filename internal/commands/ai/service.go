@@ -20,6 +20,8 @@ type ChatRequest struct {
 	SystemPrompt string
 	// MaxOutputTokens 大于 0 时限制输出长度。
 	MaxOutputTokens int
+	// AnthropicMaxOutputTokens 单独指定 Anthropic Messages 的上限，包含思考用量。
+	AnthropicMaxOutputTokens int
 	// FallbackToChat 为真时，Responses 接口返回 400 或 404 就改走 Chat Completions 再试一次。
 	FallbackToChat bool
 	// MinTimeout 大于 ai 的超时设置时，用它作为这次请求的超时。
@@ -96,10 +98,13 @@ func (s *Service) Chat(ctx context.Context, request ChatRequest) (string, error)
 	if system == "" {
 		system = cfg.Prompt
 	}
-	options := chatOptions{maxOutputTokens: request.MaxOutputTokens}
-	text, err := chatText(ctx, cfg, sel, request.Text, system, options)
 	provider := cfg.Configs[tag]
 	kind := resolveProviderType(provider)
+	options := chatOptions{maxOutputTokens: request.MaxOutputTokens}
+	if kind == formatAnthropic && request.AnthropicMaxOutputTokens > 0 {
+		options.maxOutputTokens = request.AnthropicMaxOutputTokens
+	}
+	text, err := chatText(ctx, cfg, sel, request.Text, system, options)
 	if err == nil || !request.FallbackToChat || !provider.Responses || kind == formatGemini || kind == formatAnthropic {
 		return text, err
 	}

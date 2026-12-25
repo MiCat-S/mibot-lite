@@ -32,7 +32,7 @@ func TestParseCron(t *testing.T) {
 			t.Errorf("parseCron(%q)：%v", good, err)
 		}
 	}
-	for _, bad := range []string{"0 2 * * *", "@daily", "0 0 2 * * * *", "0 0 25 * * *", "a b c d e f", ""} {
+	for _, bad := range []string{"0 2 * * *", "TZ=UTC 0 2 * * *", "@daily", "0 0 2 * * * *", "0 0 25 * * *", "a b c d e f", ""} {
 		if _, err := parseCron(bad); err == nil {
 			t.Errorf("parseCron(%q) 应该不合法", bad)
 		}
@@ -195,7 +195,7 @@ func TestImportV2Data(t *testing.T) {
 		}
 	}
 	// 列表：开启的在前，关闭的在后；HTML 能被发送时的解析器接受。
-	html := renderList(st.Tasks, true, "", ".", func(t task) string { return command.Code(t.Chat) }, time.UnixMilli(1759200000000))
+	html := renderList(st.Tasks, true, "", ".", 1, func(t task) string { return command.Code(t.Chat) }, time.UnixMilli(1759200000000))
 	if _, _, err := bot.ParseHTML(html); err != nil {
 		t.Fatalf("列表的 HTML：%v", err)
 	}
@@ -217,9 +217,12 @@ type fakeTelegram struct {
 	nextID   int
 	requests []bin.Encoder
 	// stored 是按 ID 能读到的消息（GetMessages 用），history 是好友对话的历史（从旧到新）。
-	stored  map[int]*tg.Message
-	history []*tg.Message
-	edits   []string
+	stored     map[int]*tg.Message
+	history    []*tg.Message
+	users      []tg.UserClass
+	forwardErr error
+	sendErr    error
+	edits      []string
 }
 
 var friend = &tg.User{ID: 42, AccessHash: 7, Username: "friend", FirstName: "Friend"}
@@ -243,6 +246,9 @@ func (f *fakeTelegram) Invoke(_ context.Context, input bin.Encoder, output bin.D
 		}
 		return respond(output, &tg.ContactsResolvedPeer{Peer: &tg.PeerUser{UserID: 42}, Users: []tg.UserClass{friend}})
 	case *tg.MessagesSendMessageRequest:
+		if f.sendErr != nil {
+			return f.sendErr
+		}
 		f.nextID++
 		return respond(output, &tg.UpdateShortSentMessage{ID: f.nextID, Date: int(time.Now().Unix())})
 	case *tg.MessagesGetMessagesRequest:
@@ -256,17 +262,22 @@ func (f *fakeTelegram) Invoke(_ context.Context, input bin.Encoder, output bin.D
 	case *tg.MessagesGetHistoryRequest:
 		var page []tg.MessageClass
 		for index := len(f.history) - 1; index >= 0 && len(page) < request.Limit; index-- {
-			if request.OffsetID == 0 || f.history[index].ID < request.OffsetID {
+			if f.history[index].ID > request.MinID && (request.OffsetID == 0 || f.history[index].ID < request.OffsetID) {
 				page = append(page, f.history[index])
 			}
 		}
-		return respond(output, &tg.MessagesMessages{Messages: page})
+		return respond(output, &tg.MessagesMessages{Messages: page, Users: f.users})
 	case *tg.MessagesDeleteMessagesRequest:
 		return respond(output, &tg.MessagesAffectedMessages{})
 	case *tg.MessagesEditMessageRequest:
 		f.edits = append(f.edits, request.Message)
 		return respond(output, &tg.Updates{})
-	case *tg.MessagesSendMediaRequest, *tg.MessagesForwardMessagesRequest, *tg.MessagesUpdatePinnedMessageRequest:
+	case *tg.MessagesForwardMessagesRequest:
+		if f.forwardErr != nil {
+			return f.forwardErr
+		}
+		return respond(output, &tg.Updates{})
+	case *tg.MessagesSendMediaRequest, *tg.MessagesUpdatePinnedMessageRequest:
 		return respond(output, &tg.Updates{})
 	}
 	return tgerr.New(400, "UNEXPECTED_REQUEST")

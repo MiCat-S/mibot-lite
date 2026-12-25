@@ -17,6 +17,7 @@ import (
 	"github.com/MiCat-S/mibot-lite/internal/commands/aff"
 	"github.com/MiCat-S/mibot-lite/internal/commands/ai"
 	"github.com/MiCat-S/mibot-lite/internal/commands/alias"
+	"github.com/MiCat-S/mibot-lite/internal/commands/autoextend"
 	"github.com/MiCat-S/mibot-lite/internal/commands/bf"
 	"github.com/MiCat-S/mibot-lite/internal/commands/bgp"
 	"github.com/MiCat-S/mibot-lite/internal/commands/bin"
@@ -29,6 +30,7 @@ import (
 	"github.com/MiCat-S/mibot-lite/internal/commands/ddg"
 	"github.com/MiCat-S/mibot-lite/internal/commands/dig"
 	"github.com/MiCat-S/mibot-lite/internal/commands/dme"
+	"github.com/MiCat-S/mibot-lite/internal/commands/domain"
 	"github.com/MiCat-S/mibot-lite/internal/commands/eatgif"
 	"github.com/MiCat-S/mibot-lite/internal/commands/encode"
 	"github.com/MiCat-S/mibot-lite/internal/commands/gt"
@@ -68,6 +70,7 @@ func RegisterAll(a *app.App) {
 	calc.Register(a)
 	rate.Register(a)
 	whois.Register(a)
+	domain.Register(a)
 	models := ai.Register(a)
 	gt.Register(a, models)
 	tr.Register(a)
@@ -99,6 +102,7 @@ func RegisterAll(a *app.App) {
 	cleanmember.Register(a)
 	acn.Register(a)
 	checkin.Register(a)
+	autoextend.Register(a)
 	yvlu.Register(a)
 	eatgif.Register(a)
 	sticker.Register(a)

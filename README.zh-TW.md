@@ -78,6 +78,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 | `.tr [語言] 文字` | Google 翻譯，不用設定 | 部分 |
 | `.gt [en] 文字` | AI 翻譯 | ✓ |
 | `.whois 網域` | 網域註冊資訊，支援批次查詢 | 部分 |
+| `.domain` | 免費網域續期提醒：記下到期日，到了可續期時每天提醒 | |
 | `.ip [IP\|網域]` | IP 的位置與電信業者 | ✓ |
 | `.dig 網域 [類型] [@伺服器]` | DNS 記錄，附 IP 位置與 AS | ✓ |
 | `.bgp [dns] [IP\|前綴\|AS]` | IP、前綴或 AS 的 BGP 路由：起源、上游與反向解析 | ✓ |
@@ -85,7 +86,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 | `.b64encode` `.b64decode` `.urlencode` `.urldecode` `.encode` | Base64、URL 編碼與解碼 | ✓ |
 | `.subinfo [txt] 訂閱連結` `.cha` | 訂閱的節點、協定、地區與流量到期，後者為精簡版 | |
 | `.bin 卡號前 6–8 碼` | 卡號對應的發卡銀行 | ✓ |
-| `.ids` `.dc` | 使用者或對話的資料、所在資料中心 | ✓ |
+| `.ids` `.dc` | 使用者或對話的資料、所有啟用的使用者名稱及所在資料中心 | ✓ |
 | `.speedtest` `.st` | 伺服器測速（Ookla 官方 CLI） | 部分 |
 
 **AI**
@@ -93,7 +94,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 | 指令 | 作用 | 可借 |
 |---|---|---|
 | `.ai [search] 問題` | AI 對話與連網搜尋 | 部分 |
-| `.sum [數量]` | 群組訊息摘要，也能設定排程 | 部分 |
+| `.sum [數量]` | 群組訊息摘要，可設定排程。使用 Anthropic API 時，思考和正文合計上限為 8192 個 token | 部分 |
 | `.checkapi [check\|speed\|compare] 標籤` | 檢測 AI 指令裡設定的 API：模型、測試提問、測速與比較 | |
 
 在 Telegram 收藏夾裡設定 OpenAI 或相容閘道。把下列網址、Key 和模型 ID 換成服務商提供的值，每行分開傳送。
@@ -122,8 +123,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 | `.save 連結` | 儲存或轉傳訊息，禁止轉傳的也可以 | |
 | `.dme 數量` | 刪除自己的訊息，也可以設觸發詞：別人發出時自動刪 | |
 | `.da` | 批次刪除群組訊息 | |
-| `.acron 類型 Cron 對話` | 按含秒的六段 Cron 定時傳送、複製、轉傳、刪除、置頂訊息或執行指令 | |
+| `.acron 類型 Cron 對話` | 按含秒的六段 Cron 定時傳送、複製、轉傳、收集、刪除、置頂訊息或執行指令 | |
 | `.trace [表情…]` | 追蹤指定用戶或關鍵詞，自動給他們的訊息按表情 | |
+
+排程使用 Asia/Shanghai 時區（UTC+8）。`.acron ls all 2` 查看所有工作的第 2 頁，每頁 10 個。
+`.acron edit 1 2 time 08:30 09:00` 將工作 1 和 2 分別改為每天 8:30 和 9:00 執行。
+`on`、`off`、`rm` 也能一次指定多個 ID，刪除後其餘工作的編號不變。
+執行回報預設關閉。`.acron setreceipt all me` 將現有和新工作的回報傳到「已儲存的訊息」，`.acron setreceipt 2 off` 只關閉工作 2 的回報。
+
+`.acron collect 0 0 8 * * * me @source @alice,@bob 5` 每天早上 8 點從 `@source` 轉傳最多 5 則新訊息到「已儲存的訊息」。
+從新增或更換來源後開始算，每次只看最近 100 則，從舊到新轉傳，不足時不重複傳送。
+最多指定 5 個傳送者，只收最近 24 小時的訊息。將傳送者換成 `*` 就收一般使用者的訊息，不限 24 小時。
+來源很活躍時，超出範圍的訊息可能會遺漏。更多用法請看 `.help acron`。
 
 **群組管理**
 
@@ -143,6 +154,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MiCat-S/mibot-lite/main/scri
 |---|---|---|
 | `.acn` `.autochangename` | 依時間、天氣自動改暱稱 | |
 | `.checkin` | 每天定時向機器人簽到，可以點回調按鈕，發彙總 | |
+| `.autoextend` | 盯著機器人的到期通知，關機前自動點「延長」按鈕 | |
 | `.sudo` `.sure` | 把指令借給名單裡的人，見下文 | |
 
 ### 借用帳號：.sudo 和 .sure

@@ -85,6 +85,7 @@ owner; blank means owner only.
 | `.tr [language] <text>` | Google Translate, no setup needed | partly |
 | `.gt [en] <text>` | AI translation | ✓ |
 | `.whois <domain>` | Domain registration data, in batches too | partly |
+| `.domain` | Renewal reminders for free domains: daily notices once renewal opens | |
 | `.ip [IP\|domain]` | Location and network of an IP | ✓ |
 | `.dig <domain> [type] [@server]` | DNS records, with IP location and ASN | ✓ |
 | `.bgp [dns] [IP\|prefix\|AS]` | BGP route of an IP, prefix or AS: origin, upstreams, reverse DNS | ✓ |
@@ -92,7 +93,7 @@ owner; blank means owner only.
 | `.b64encode` `.b64decode` `.urlencode` `.urldecode` `.encode` | Base64 and URL encoding and decoding | ✓ |
 | `.subinfo [txt] <link>` `.cha` | Nodes, protocols, regions, traffic and expiry of a proxy subscription; the latter is the short form | |
 | `.bin <first 6–8 card digits>` | Issuing bank of a card BIN | ✓ |
-| `.ids` `.dc` | Profile of a user or chat, and its data center | ✓ |
+| `.ids` `.dc` | User or chat profile, all active usernames and data center | ✓ |
 | `.speedtest` `.st` | Server speed test (official Ookla CLI) | partly |
 
 **AI**
@@ -100,7 +101,7 @@ owner; blank means owner only.
 | Command | What it does | Lend |
 |---|---|---|
 | `.ai [search] <question>` | AI chat and web search | partly |
-| `.sum [count]` | Group chat summaries, also on a schedule | partly |
+| `.sum [count]` | Group summaries, on demand or scheduled. The bot requests up to 8,192 tokens per Anthropic summary, including thinking | partly |
 | `.checkapi [check\|speed\|compare] <tag>` | Test the APIs configured for the AI command: models, test prompt, speed, comparison | |
 
 Configure OpenAI or a compatible gateway in Telegram Saved Messages. Replace the URL, key and model ID with your provider’s values and send each line separately.
@@ -129,8 +130,19 @@ New configurations use Chat Completions by default. Send `.ai config set main re
 | `.save <link>` | Save or forward messages, even where forwarding is restricted | |
 | `.dme <count>` | Delete your own messages, or set trigger words that do it when someone else sends them | |
 | `.da` | Delete group messages in bulk | |
-| `.acron <type> <cron> <chat>` | Scheduled (6-field cron with seconds) sending, copying, forwarding, deleting or pinning of messages, or running a command | |
+| `.acron <type> <cron> <chat>` | Schedule messages, copies, forwards, collections, deletions, pins or commands using six-field cron with seconds | |
 | `.trace [emoji…]` | Auto-react to messages from chosen users or containing keywords | |
+
+Schedules use Asia/Shanghai time (UTC+8). `.acron ls all 2` shows the second page of all tasks, 10 per page.
+`.acron edit 1 2 time 08:30 09:00` sets tasks 1 and 2 to run daily at 08:30 and 09:00 respectively.
+`on`, `off` and `rm` also accept multiple IDs. Deleting a task keeps the other IDs unchanged.
+Receipts are off by default. `.acron setreceipt all me` sends receipts for existing and new tasks to Saved Messages.
+`.acron setreceipt 2 off` disables them for task 2.
+
+`.acron collect 0 0 8 * * * me @source @alice,@bob 5` forwards up to five new messages from `@source` to Saved Messages every day at 08:00.
+Collection starts when you add a task or change its source. Each run checks the latest 100 messages and forwards matches oldest first, without repeats.
+Specify up to five senders to collect their messages from the past 24 hours, or use `*` to collect messages from human users without the 24-hour limit.
+Busy chats can push messages outside the scan window. See `.help acron` for more options.
 
 **Group administration**
 
@@ -150,6 +162,7 @@ New configurations use Chat Completions by default. Send `.ai config set main re
 |---|---|---|
 | `.acn` `.autochangename` | Change your display name automatically by time and weather | |
 | `.checkin` | Daily scheduled check-ins with bots, optionally pressing a callback button, with a summary | |
+| `.autoextend` | Watches a bot's expiry notices and presses its "extend" button before shutdown | |
 | `.sudo` `.sure` | Lend commands to people on a list, see below | |
 
 ### Lending the account: .sudo and .sure

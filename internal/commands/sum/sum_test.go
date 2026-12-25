@@ -3,6 +3,8 @@ package sum
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,8 +19,10 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/robfig/cron/v3"
 
+	"github.com/MiCat-S/mibot-lite/internal/app"
 	"github.com/MiCat-S/mibot-lite/internal/bot"
 	"github.com/MiCat-S/mibot-lite/internal/command"
+	"github.com/MiCat-S/mibot-lite/internal/commands/ai"
 	"github.com/MiCat-S/mibot-lite/internal/commands/kit"
 	"github.com/MiCat-S/mibot-lite/internal/store"
 )
@@ -272,7 +276,11 @@ func TestSumOwnProviderProtocols(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)
 				}
-				if test.tokens != "" && body[test.tokens] != float64(2000) {
+				want := 2000
+				if test.kind == "anthropic" {
+					want = 8192
+				}
+				if test.tokens != "" && body[test.tokens] != float64(want) {
 					t.Errorf("缺少输出上限：%v", body)
 				}
 				if test.kind == "responses" && body["store"] != false {
@@ -292,6 +300,50 @@ func TestSumOwnProviderProtocols(t *testing.T) {
 				t.Fatalf("摘要结果不对：%q，%v", output, err)
 			}
 		})
+	}
+}
+
+func TestSumSharedProviderLimits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		switch r.URL.Path {
+		case "/v1/messages":
+			if body["max_tokens"] != float64(8192) {
+				t.Errorf("Anthropic 上限不对：%v", body)
+			}
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"摘要"}]}`))
+		case "/v1/chat/completions":
+			if body["max_tokens"] != float64(2000) {
+				t.Errorf("聊天接口上限不对：%v", body)
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"摘要"}}]}`))
+		default:
+			t.Errorf("意外的请求地址：%s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	a := &app.App{Root: t.TempDir(), Registry: command.New(nil, slog.New(slog.DiscardHandler))}
+	defer a.Registry.Abort()
+	if err := os.Mkdir(a.DataDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`{"configs":{"main":{"url":"%s/v1/messages","key":"k"},"alt":{"url":"%s/v1","key":"k","models":{"chat":"claude-alias"}}},"currentChatTag":"main","currentChatModel":"gateway-alias"}`, server.URL, server.URL)
+	if err := os.WriteFile(filepath.Join(a.DataDir(), "ai.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := sumService{models: ai.Register(a)}
+	db := sumDefaults()
+	for _, tag := range []string{"", "alt"} {
+		backend, err := s.backend(db, tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if output, err := backend.call(t.Context(), db, "消息", "提示"); err != nil || output != "摘要" {
+			t.Fatalf("共享模型摘要不对：%q，%v", output, err)
+		}
 	}
 }
 
