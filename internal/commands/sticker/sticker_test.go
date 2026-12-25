@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/MiCat-S/mibot-lite/internal/bot"
 	"github.com/MiCat-S/mibot-lite/internal/commands/kit"
+	"github.com/MiCat-S/mibot-lite/internal/store"
 )
 
 // packs 是一个只懂三个贴纸接口的假 Telegram：包名 → 已有张数，capacity 张就满。
@@ -24,7 +26,11 @@ type packs struct {
 	count    map[string]int
 	capacity int
 	notMine  map[string]bool
-	calls    []string
+	// rejected 是 Telegram 不收的链接名：新建和 checkShortName 都报名字无效。
+	rejected map[string]bool
+	// titles 是自己的包的标题（链接名 → 标题），没写的标题就是链接名。
+	titles map[string]string
+	calls  []string
 }
 
 func (p *packs) Invoke(_ context.Context, input bin.Encoder, output bin.Decoder) error {
@@ -58,8 +64,46 @@ func (p *packs) Invoke(_ context.Context, input bin.Encoder, output bin.Decoder)
 		}
 		p.count[name]++
 		return respond(name)
+	case *tg.MessagesGetMyStickersRequest:
+		p.calls = append(p.calls, "mine")
+		var sets []tg.StickerSetCoveredClass
+		names := make([]string, 0, len(p.count))
+		for name := range p.count {
+			if !p.notMine[name] {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			title := p.titles[name]
+			if title == "" {
+				title = name
+			}
+			sets = append(sets, &tg.StickerSetNoCovered{Set: tg.StickerSet{ShortName: name, Title: title}})
+		}
+		var buffer bin.Buffer
+		if err := (&tg.MessagesMyStickers{Count: len(sets), Sets: sets}).Encode(&buffer); err != nil {
+			return err
+		}
+		return output.Decode(&buffer)
+	case *tg.StickersCheckShortNameRequest:
+		p.calls = append(p.calls, "check "+request.ShortName)
+		if p.rejected[request.ShortName] {
+			return tgerr.New(400, "SHORT_NAME_INVALID")
+		}
+		if _, taken := p.count[request.ShortName]; taken {
+			return tgerr.New(400, "SHORT_NAME_OCCUPIED")
+		}
+		var buffer bin.Buffer
+		if err := (&tg.BoolTrue{}).Encode(&buffer); err != nil {
+			return err
+		}
+		return output.Decode(&buffer)
 	case *tg.StickersCreateStickerSetRequest:
 		p.calls = append(p.calls, fmt.Sprintf("create %s %q", request.ShortName, request.Title))
+		if p.rejected[request.ShortName] {
+			return tgerr.New(400, "PACK_SHORT_NAME_INVALID")
+		}
 		p.count[request.ShortName] = 1
 		return respond(request.ShortName)
 	}
@@ -113,14 +157,15 @@ func TestSaveFindsOrCreatesAPack(t *testing.T) {
 		for name, count := range c.existing {
 			fake.count[name] = count
 		}
-		pack, created, err := save(context.Background(), client(fake, c.username), ".", c.target, c.sticker)
+		pack, created, err := save(context.Background(), client(fake, c.username), ".", Pack{Name: c.target}, c.sticker)
+		err = Explain(err)
 		if c.failure != "" {
 			text, _ := kit.IsUserError(err)
 			if !strings.Contains(text, c.failure) {
 				t.Errorf("%s：错误是 %v，应含 %q", c.name, err, c.failure)
 			}
-		} else if err != nil || pack != c.wantPack || created != c.created {
-			t.Errorf("%s：得到 %q created=%v err=%v，应为 %q created=%v", c.name, pack, created, err, c.wantPack, c.created)
+		} else if err != nil || pack.Name != c.wantPack || created != c.created {
+			t.Errorf("%s：得到 %q created=%v err=%v，应为 %q created=%v", c.name, pack.Name, created, err, c.wantPack, c.created)
 		}
 		if !slices.Equal(fake.calls, c.calls) {
 			t.Errorf("%s：请求\n  %s\n应为\n  %s", c.name, strings.Join(fake.calls, "\n  "), strings.Join(c.calls, "\n  "))
@@ -131,9 +176,9 @@ func TestSaveFindsOrCreatesAPack(t *testing.T) {
 // 文档里另一个表示「满了」的错误码也要能换到下一个包。
 func TestSaveSkipsFullPackWithEitherCode(t *testing.T) {
 	fake := &packs{fullCode: "STICKERPACK_STICKERS_TOO_MUCH", capacity: 3, count: map[string]int{"cat_static_1": 3}}
-	pack, created, err := save(context.Background(), client(fake, "cat"), ".", "", staticSticker())
-	if err != nil || pack != "cat_static_2" || !created {
-		t.Errorf("得到 %q created=%v err=%v，应新建 cat_static_2", pack, created, err)
+	pack, created, err := save(context.Background(), client(fake, "cat"), ".", Pack{}, staticSticker())
+	if err != nil || pack.Name != "cat_static_2" || !created {
+		t.Errorf("得到 %q created=%v err=%v，应新建 cat_static_2", pack.Name, created, err)
 	}
 }
 
@@ -167,15 +212,108 @@ func TestStickerOf(t *testing.T) {
 	}
 }
 
-func TestValidPackName(t *testing.T) {
-	for _, good := range []string{"a", "Cat_static_1", "x9"} {
-		if !ValidPackName(good) {
+func TestValidTitle(t *testing.T) {
+	for _, good := range []string{"男人", "man", "我的 收藏", strings.Repeat("猫", 64)} {
+		if !ValidTitle(good) {
 			t.Errorf("%q 应该合法", good)
 		}
 	}
-	for _, bad := range []string{"", "1abc", "_a", "a-b", "a b", "猫", strings.Repeat("a", 65)} {
-		if ValidPackName(bad) {
+	for _, bad := range []string{"", "  ", strings.Repeat("猫", 65)} {
+		if ValidTitle(bad) {
 			t.Errorf("%q 应该不合法", bad)
 		}
+	}
+}
+
+// 固定随机链接名，依次给出 names 里的值。
+func fixedNames(t *testing.T, names ...string) {
+	t.Helper()
+	old := randomLetters
+	index := 0
+	randomLetters = func(int) string {
+		name := names[min(index, len(names)-1)]
+		index++
+		return name
+	}
+	t.Cleanup(func() { randomLetters = old })
+}
+
+// 用户写的是标题：自己已有这个标题的包就用它（不分大小写）；没有就随机起链接名，被占了换一个。
+func TestFindOrPlan(t *testing.T) {
+	fixedNames(t, "taken", "qwerty")
+	fake := &packs{count: map[string]int{"abcdef": 3, "taken": 1}, capacity: 120, titles: map[string]string{"abcdef": "男人"},
+		notMine: map[string]bool{"taken": true}}
+	api := client(fake, "cat").API()
+	if pack, err := FindOrPlan(context.Background(), api, "男人"); err != nil || pack != (Pack{Name: "abcdef", Title: "男人", Exists: true}) {
+		t.Errorf("existing title: %+v %v", pack, err)
+	}
+	pack, err := FindOrPlan(context.Background(), api, "猫猫")
+	if err != nil || pack != (Pack{Name: "qwerty", Title: "猫猫"}) {
+		t.Errorf("new title: %+v %v", pack, err)
+	}
+	if !slices.Contains(fake.calls, "check taken") || !slices.Contains(fake.calls, "check qwerty") {
+		t.Errorf("did not retry an occupied random name: %q", fake.calls)
+	}
+	if got := randomLettersDefault(); len(got) != nameLength || strings.Trim(got, "abcdefghijklmnopqrstuvwxyz") != "" {
+		t.Errorf("random name %q is not %d lowercase letters", got, nameLength)
+	}
+}
+
+// 旧设置把用户写的 man 直接当了链接名，Telegram 不收：改成拿 man 当标题、随机起链接名，存回设置后存进去。
+func TestSaveDefaultMigratesLegacyName(t *testing.T) {
+	fixedNames(t, "zxcvbn")
+	fake := &packs{count: map[string]int{}, capacity: 120, rejected: map[string]bool{"man": true}}
+	saved := store.New(filepath.Join(t.TempDir(), "sticker.json"), func() settings { return settings{DefaultPack: "man"} })
+	pack, created, err := saveDefault(context.Background(), client(fake, "cat"), ".", saved, settings{DefaultPack: "man"}, staticSticker())
+	if err != nil || !created || pack != (Pack{Name: "zxcvbn", Title: "man"}) {
+		t.Fatalf("got %+v created=%v err=%v", pack, created, err)
+	}
+	current, _ := saved.Read()
+	if current != (settings{DefaultPack: "zxcvbn", DefaultTitle: "man"}) {
+		t.Errorf("settings not migrated: %+v", current)
+	}
+	if !slices.Contains(fake.calls, `create zxcvbn "man"`) {
+		t.Errorf("calls %q", fake.calls)
+	}
+}
+
+// to 标题：已有的包满了要把「已满」报出来；没有这个标题就新建一个，链接随机起。
+func TestSaveTitled(t *testing.T) {
+	fixedNames(t, "plmokn")
+	fake := &packs{count: map[string]int{"abcdef": 3}, capacity: 3, titles: map[string]string{"abcdef": "满了"}}
+	_, _, err := saveTitled(context.Background(), client(fake, "cat"), ".", "满了", staticSticker())
+	if text, _ := kit.IsUserError(err); text != "贴纸包已满" {
+		t.Errorf("full pack: %v", err)
+	}
+	pack, created, err := saveTitled(context.Background(), client(fake, "cat"), ".", "新的", staticSticker())
+	if err != nil || !created || pack != (Pack{Name: "plmokn", Title: "新的"}) {
+		t.Errorf("new pack: %+v created=%v err=%v", pack, created, err)
+	}
+}
+
+// 等 Telegram 的时候默认包被别人改了：迁移不覆盖新设置。
+func TestSaveDefaultMigrationKeepsNewerSetting(t *testing.T) {
+	fixedNames(t, "zxcvbn")
+	fake := &packs{count: map[string]int{}, capacity: 120, rejected: map[string]bool{"man": true}}
+	saved := store.New(filepath.Join(t.TempDir(), "sticker.json"), func() settings { return settings{} })
+	newer := settings{DefaultPack: "qazwsx", DefaultTitle: "新的"}
+	if err := saved.Update(func(value *settings) error { *value = newer; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := saveDefault(context.Background(), client(fake, "cat"), ".", saved, settings{DefaultPack: "man"}, staticSticker())
+	if text, _ := kit.IsUserError(err); !strings.Contains(text, "刚被改过") {
+		t.Errorf("err %v", err)
+	}
+	if current, _ := saved.Read(); current != newer {
+		t.Errorf("newer setting overwritten: %+v", current)
+	}
+}
+
+// 旧设置只有链接名、包已经在：提示里显示链接名，不显示编出来的标题。
+func TestLegacyExistingPackLabel(t *testing.T) {
+	fake := &packs{count: map[string]int{"mypack": 1}, capacity: 120}
+	pack, created, err := save(context.Background(), client(fake, "cat"), ".", Pack{Name: "mypack"}, staticSticker())
+	if err != nil || created || pack.Title != "" || !strings.Contains(pack.label(), ">mypack<") {
+		t.Errorf("pack %+v created=%v err=%v label %s", pack, created, err, pack.label())
 	}
 }

@@ -42,7 +42,10 @@ import (
 const quoteEndpoint = "https://yvlu.are.sb/generate.webp"
 
 type yvluConfig struct {
+	// StickerSet 是贴纸包的链接名，字段名照原插件。
 	StickerSet string `json:"stickerSetShortName"`
+	// StickerTitle 是贴纸包标题，新建时用；原插件没有，那时链接名也当标题。
+	StickerTitle string `json:"stickerSetTitle,omitempty"`
 }
 
 // yvluOptions 是解析好的一次调用。
@@ -188,7 +191,7 @@ func yvluHelp(prefix string) string {
 		"yvlu google|twitter|joypixels|blob|apple</code> 换 emoji 风格\n• <code>" + p +
 		"yvlu hidden</code> 隐藏头像和昵称\n• <code>" + p + "yvlu scale 倍数</code> 渲染倍数，1 到 20\n• <code>" + p +
 		"yvlu s</code> 保存回复的贴纸或图片到贴纸包\n• <code>" + p +
-		"yvlu config</code> 查看配置\n• <code>" + p + "yvlu config sticker 贴纸包名</code> 设置贴纸包\n\n" +
+		"yvlu config</code> 查看配置\n• <code>" + p + "yvlu config sticker 标题</code> 设置贴纸包（没有就新建，链接随机起）\n\n" +
 		"背景色、emoji 风格、hidden、scale 可以和其他参数一起写，比如 <code>" + p + "yvlu r 3 google hidden</code>；" +
 		"伪造文本时写在 f 前面。图片由远程 quote 服务渲染，需要网络可达。"
 }
@@ -637,27 +640,35 @@ func (s *yvluService) config(ctx context.Context, inv *command.Invocation) error
 		if err != nil {
 			return err
 		}
-		name := current.StickerSet
-		text := "📝 <b>语录配置</b>\n贴纸包名：" + command.Code(kit.OrDefault(name, "未设置"))
-		if name != "" {
-			text += "\n贴纸包链接：t.me/addstickers/" + command.Escape(name)
+		text := "📝 <b>语录配置</b>\n贴纸包：未设置"
+		if current.StickerSet != "" {
+			title := kit.OrDefault(current.StickerTitle, current.StickerSet)
+			text = "📝 <b>语录配置</b>\n贴纸包：" + command.Escape(title) + "（t.me/addstickers/" + command.Escape(current.StickerSet) + "）"
 		}
-		return inv.Edit(ctx, text+"\n"+command.Code(inv.Prefix+"yvlu config sticker 贴纸包名"))
+		return inv.Edit(ctx, text+"\n"+command.Code(inv.Prefix+"yvlu config sticker 标题"))
 	}
 	if action != "sticker" && action != "stickerset" && action != "set" {
-		return kit.Failf("未知的配置项：%s。可用配置命令：%syvlu config sticker 贴纸包名", inv.Arg(1), inv.Prefix)
+		return kit.Failf("未知的配置项：%s。可用配置命令：%syvlu config sticker 标题", inv.Arg(1), inv.Prefix)
 	}
-	name := strings.Join(inv.Args[2:], "_")
-	if name == "" {
-		return kit.Usage(inv.Prefix, "yvlu config sticker 贴纸包名")
+	// 写的是标题；已有这个标题的包就用它，没有就随机起链接名，第一次保存时新建。规则和 .sticker 一样。
+	title := strings.Join(inv.Args[2:], " ")
+	if title == "" {
+		return kit.Usage(inv.Prefix, "yvlu config sticker 标题")
 	}
-	if !sticker.ValidPackName(name) {
-		return kit.Fail(sticker.PackNameRule)
+	if !sticker.ValidTitle(title) {
+		return kit.Fail(sticker.TitleRule)
 	}
-	if err := s.store.Update(func(config *yvluConfig) error { config.StickerSet = name; return nil }); err != nil {
+	pack, err := sticker.FindOrPlan(ctx, inv.Client.API(), title)
+	if err != nil {
+		return kit.FailWith("查不了贴纸包", sticker.Explain(err))
+	}
+	if err := s.store.Update(func(config *yvluConfig) error {
+		config.StickerSet, config.StickerTitle = pack.Name, pack.Title
+		return nil
+	}); err != nil {
 		return err
 	}
-	return inv.Edit(ctx, kit.Feedback("success", "贴纸包配置已更新", "已设置贴纸包："+name+"\n贴纸包链接：t.me/addstickers/"+name))
+	return inv.Edit(ctx, kit.Feedback("success", "贴纸包配置已更新", "贴纸包："+pack.Title+"\n贴纸包链接：t.me/addstickers/"+pack.Name))
 }
 
 // saveSticker 把被回复的贴纸或图片加进配置好的贴纸包，
@@ -668,7 +679,7 @@ func (s *yvluService) saveSticker(ctx context.Context, inv *command.Invocation) 
 		return err
 	}
 	if strings.TrimSpace(config.StickerSet) == "" {
-		return kit.Failf("未配置贴纸包，请使用 %syvlu config sticker 贴纸包名", inv.Prefix)
+		return kit.Failf("未配置贴纸包，请使用 %syvlu config sticker 标题", inv.Prefix)
 	}
 	reply, err := kit.Reply(ctx, inv)
 	if err != nil {
@@ -703,7 +714,11 @@ func (s *yvluService) saveSticker(ctx context.Context, inv *command.Invocation) 
 	}
 
 	item := tg.InputStickerSetItem{Document: document, Emoji: "📝"}
-	created, err := sticker.AddToPack(ctx, inv.Client.API(), config.StickerSet, config.StickerSet, item)
+	created, err := sticker.AddToPack(ctx, inv.Client.API(), config.StickerSet, kit.OrDefault(config.StickerTitle, config.StickerSet), item)
+	if tgerr.Is(err, "PACK_SHORT_NAME_INVALID") {
+		// 原插件的设置把用户写的名字直接当了链接名，Telegram 可能不收。
+		return kit.Failf("贴纸包链接 %s Telegram 不接受，用 %syvlu config sticker 标题 重新设一次，链接会随机起", config.StickerSet, inv.Prefix)
+	}
 	if err != nil {
 		return sticker.Explain(err)
 	}
