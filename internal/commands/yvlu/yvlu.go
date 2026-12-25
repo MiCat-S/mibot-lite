@@ -68,8 +68,8 @@ type yvluOptions struct {
 	EmojiBrand string
 	Hidden     bool
 	Scale      int
-	// Style 是版式：空着是渲染服务默认的新版式（气泡带尾巴和描边），classic 是经典版式
-	// （纯色圆角气泡，头像在上，和大多数 quote 渲染器一样）。
+	// Style 是版式，空着用 defaultStyle。classic 是经典版式（纯色圆角气泡、头像在上，
+	// 和大多数 quote 渲染器一样）；glass 是渲染服务自己的新版式（气泡带尾巴和描边、头像靠下）。
 	Style string
 }
 
@@ -79,6 +79,8 @@ const (
 	defaultEmojiBrand = "apple"
 	defaultScale      = 2
 	maxScale          = 20
+	// defaultStyle 要写明：渲染服务不指定版式时用的是 glass。
+	defaultStyle = "classic"
 )
 
 // emojiBrands 是远程服务认得的 emoji 风格。
@@ -130,8 +132,8 @@ func styleToken(options *yvluOptions, tokens []string, index int) int {
 	case word == "hidden" || word == "hide":
 		options.Hidden = true
 		return 1
-	case word == "classic":
-		options.Style = "classic"
+	case word == "classic" || word == "glass":
+		options.Style = word
 		return 1
 	case word == "bg":
 		if !boundColor.MatchString(next) && !strings.EqualFold(next, "random") {
@@ -195,11 +197,11 @@ func yvluHelp(prefix string) string {
 		"yvlu webp|image|png|stories [消息数]</code> 指定输出格式\n• <code>" + p +
 		"yvlu bg #色值|random</code> 换背景色，<code>#色1/#色2</code> 是渐变\n• <code>" + p +
 		"yvlu google|twitter|joypixels|blob|apple</code> 换 emoji 风格\n• <code>" + p +
-		"yvlu hidden</code> 隐藏头像和昵称\n• <code>" + p + "yvlu classic</code> 经典版式：纯色圆角气泡、头像在上，不带尾巴和描边\n• <code>" + p +
+		"yvlu hidden</code> 隐藏头像和昵称\n• <code>" + p + "yvlu glass</code> 换成新版式：气泡带尾巴和描边、头像靠下；默认是经典版式，纯色圆角气泡、头像在上\n• <code>" + p +
 		"yvlu scale 倍数</code> 渲染倍数，1 到 20\n• <code>" + p +
 		"yvlu s</code> 保存回复的贴纸或图片到贴纸包\n• <code>" + p +
 		"yvlu config</code> 查看配置\n• <code>" + p + "yvlu config sticker 标题</code> 设置贴纸包（没有就新建，链接随机起）\n\n" +
-		"背景色、emoji 风格、hidden、classic、scale 可以和其他参数一起写，比如 <code>" + p + "yvlu r 3 google hidden</code>；" +
+		"背景色、emoji 风格、hidden、glass、scale 可以和其他参数一起写，比如 <code>" + p + "yvlu r 3 google hidden</code>；" +
 		"伪造文本时写在 f 前面。图片由远程 quote 服务渲染，需要网络可达。"
 }
 
@@ -487,7 +489,7 @@ type quotePayload struct {
 	Height          int            `json:"height"`
 	Scale           int            `json:"scale"`
 	EmojiBrand      string         `json:"emojiBrand"`
-	Style           string         `json:"style,omitempty"`
+	Style           string         `json:"style"`
 	Messages        []quoteMessage `json:"messages"`
 }
 
@@ -780,7 +782,7 @@ func (s *yvluService) build(ctx context.Context, inv *command.Invocation, reply 
 	if options.Scale > 0 {
 		payload.Scale = options.Scale
 	}
-	payload.Style = options.Style
+	payload.Style = kit.OrDefault(options.Style, defaultStyle)
 	if options.Format != "quote" {
 		payload.Format = "png"
 	}
