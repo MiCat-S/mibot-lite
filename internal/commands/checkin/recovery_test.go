@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,6 +105,123 @@ func TestCheckinOvernightPreservesPlanAcrossMidnight(t *testing.T) {
 	cfg, _ = s.store.Read()
 	if len(f.sent) != 2 || cfg.LastRunDate != dateOf(day) {
 		t.Fatalf("overnight did not run once: %+v %v", cfg, f.sent)
+	}
+}
+
+func TestDelayedPlanKeepsWindowDate(t *testing.T) {
+	day := time.Date(2026, 11, 7, 0, 0, 0, 0, shanghai)
+	for _, tt := range []struct {
+		start, end, slot string
+		hours            int
+	}{
+		{"23:59", "", "23:59", 24},      // 固定时间，延迟跨午夜
+		{"10:00", "11:00", "10:59", 11}, // 超出结束时间
+		{"22:00", "02:00", "01:59", 26}, // 跨午夜时段
+		{"10:00", "10:00", "09:59", 34}, // 延迟跨过下一轮开始时间
+	} {
+		cfg := config{RunTime: tt.start, RunTimeEnd: tt.end, RandomDelay: 5}
+		cfg.plan(dateOf(day), func(n int) int { return n - 1 })
+		due := day.Add(time.Duration(tt.hours)*time.Hour + 4*time.Minute - time.Millisecond)
+		if cfg.CurrentRunTime != tt.slot || cfg.NextRunAt != due.UnixMilli() {
+			t.Fatalf("%s-%s: %+v, want %s at %v", tt.start, tt.end, cfg, tt.slot, due)
+		}
+		for _, now := range []time.Time{due.Add(-time.Minute), due, due.Add(time.Minute)} {
+			if got := scheduleDate(cfg, now); got != dateOf(day) {
+				t.Errorf("plan at %v changed to %s at %v", due, got, now)
+			}
+		}
+		if got := scheduleDate(cfg, due.AddDate(0, 0, 1)); got == dateOf(day) {
+			t.Errorf("expired plan still active: %+v", cfg)
+		}
+	}
+}
+
+func TestCheckinDelaySurvivesRestart(t *testing.T) {
+	r := command.New(nil, slog.New(slog.DiscardHandler))
+	defer r.Abort()
+	path := filepath.Join(t.TempDir(), "checkin.json")
+	s := &service{a: &app.App{Registry: r}, store: store.New(path, defaults)}
+	day := time.Date(2026, 11, 7, 0, 0, 0, 0, shanghai)
+	if err := s.store.Update(func(c *config) error {
+		// 旧版已经挑好分钟，还没有把额外延迟算进来。
+		c.PlannedDate, c.CurrentRunTime, c.RandomDelay = dateOf(day), "10:37", 5
+		c.Targets = []signTarget{{ID: "a", Target: "@sign_bot", Command: "/sign", Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeBot{reply: func(id int) *tg.Message { return botMessage(id+1, "OK", nil) }}
+	client := fakeClient(t, f)
+	s.tick(t.Context(), client, day)
+	cfg, err := s.store.Read()
+	slot := day.Add(10*time.Hour + 37*time.Minute)
+	due := time.UnixMilli(cfg.NextRunAt)
+	if err != nil || cfg.CurrentRunTime != "10:37" || due.Before(slot) || !due.Before(slot.Add(5*time.Minute)) {
+		t.Fatalf("wrong delayed plan: %+v %v", cfg, err)
+	}
+	// 从磁盘重启，临近执行时刻也不重新抽延迟，等待时允许自动更新。
+	s.store = store.New(path, defaults)
+	if wake := s.tick(t.Context(), client, due.Add(-time.Millisecond)); !wake.Equal(due) || len(f.sent) != 0 || r.Busy() != 0 {
+		t.Fatalf("wake %v, want %v, sent %v, busy %d", wake, due, f.sent, r.Busy())
+	}
+	if !r.Quiesce(t.Context(), time.Second) {
+		t.Fatal("pending delay blocked update")
+	}
+	s.tick(t.Context(), client, due)
+	if len(f.sent) != 0 {
+		t.Fatal("sent during maintenance")
+	}
+	r.Resume()
+	s.store = store.New(path, defaults)
+	s.tick(t.Context(), client, due.Add(time.Minute))
+	s.tick(t.Context(), client, due.Add(2*time.Minute))
+	cfg, err = s.store.Read()
+	if err != nil || cfg.NextRunAt != due.UnixMilli() || cfg.LastRunDate != dateOf(day) || len(f.sent) != 2 || f.sent[0] != "/sign" {
+		t.Fatalf("expected one catch-up: %+v %v %v", cfg, f.sent, err)
+	}
+}
+
+func TestPendingCheckinSettingsAndManualRun(t *testing.T) {
+	s := &service{store: store.New(filepath.Join(t.TempDir(), "checkin.json"), defaults)}
+	f := &fakeBot{reply: func(id int) *tg.Message { return botMessage(id+1, "OK", nil) }}
+	inv := &command.Invocation{Client: fakeClient(t, f), Message: &bot.Message{Peer: &tg.PeerUser{UserID: 1}, ID: 1}}
+	run := func(args ...string) {
+		t.Helper()
+		inv.Args = args
+		if err := s.handle(t.Context(), inv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	today := dateOf(time.Now())
+	if err := s.store.Update(func(c *config) error {
+		c.RunTime, c.RunTimeEnd, c.RandomDelay = "23:59", "", 10
+		c.Targets = []signTarget{{ID: "a", Target: "@sign_bot", Command: "/sign", Enabled: true}}
+		c.plan(today, func(int) int { return 5 * 60_000 })
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run("config")
+	cfg, _ := s.store.Read()
+	due := time.UnixMilli(cfg.NextRunAt).In(shanghai)
+	if !strings.Contains(f.edited, due.Format(time.DateTime)) {
+		t.Fatalf("want %v in %s", due, f.edited)
+	}
+	// 当晚手动完成后，延迟到次日凌晨的同一轮不再执行。
+	run()
+	s.tick(t.Context(), inv.Client, due)
+	cfg, err := s.store.Read()
+	if err != nil || cfg.LastRunDate != today || len(f.sent) != 1 || f.sent[0] != "/sign" {
+		t.Fatalf("manual check-in repeated: %+v %v %v", cfg, f.sent, err)
+	}
+	run("set", "delay", "0")
+	if cfg, _ = s.store.Read(); cfg.NextRunAt != 0 || cfg.PlannedDate != "" || cfg.CurrentRunTime != "" {
+		t.Fatalf("old plan survived delay change: %+v", cfg)
+	}
+	s.tick(t.Context(), inv.Client, due)
+	run("reset")
+	if cfg, _ = s.store.Read(); cfg.NextRunAt != 0 || cfg.PlannedDate != "" || cfg.LastRunDate != "" {
+		t.Fatalf("reset left a plan: %+v", cfg)
 	}
 }
 

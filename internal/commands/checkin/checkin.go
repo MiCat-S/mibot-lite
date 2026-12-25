@@ -57,9 +57,11 @@ type config struct {
 	// LastRunDate 是最近一次执行全部签到的日期，格式和原插件一样是 2006/1/2。
 	LastRunDate string       `json:"lastRunDate"`
 	Targets     []signTarget `json:"targets"`
-	// CurrentRunTime 是给 PlannedDate 那天挑好的执行时刻。存下来，重启后不会重挑。
+	// PlannedDate 按签到时段开始的日期记。CurrentRunTime 是选中的 HH:MM，
+	// NextRunAt 是加上随机延迟后的实际时间（Unix 毫秒），可能已经跨日。
 	CurrentRunTime string `json:"currentRunTime,omitempty"`
 	PlannedDate    string `json:"plannedDate,omitempty"`
+	NextRunAt      int64  `json:"nextRunAt,omitempty"`
 	// Attempted 记录本轮已经开始的目标；发送前落盘，取消或崩溃后只继续尚未开始的目标。
 	AttemptDate string   `json:"attemptDate,omitempty"`
 	Attempted   []string `json:"attempted,omitempty"`
@@ -132,7 +134,7 @@ func help(prefix string) string {
 		"<b>设置</b>\n" +
 		"• " + c(" set time 10:00") + " 开始时间\n" +
 		"• " + c(" set range 11:30") + " 在开始时间到这个时间之间随机挑一分钟签，可以跨午夜；不写时间就改回固定时间\n" +
-		"• " + c(" set delay 分钟数") + " 到点后再随机多等 0 到这么多分钟，最多 60\n" +
+		"• " + c(" set delay 分钟数") + " 随机延迟，最多 60 分钟。计划时间包含延迟，重启后不重抽\n" +
 		"• " + c(" set bot Token 对话 ID|off") + " 汇总改用机器人推送\n" +
 		"• " + c(" set log 对话|off") + " 汇总发到这个对话\n" +
 		"• " + c(" config") + " 查看设置\n\n" +
@@ -161,7 +163,8 @@ func (s *service) handle(ctx context.Context, inv *command.Invocation) error {
 		return s.show(ctx, inv)
 	case "reset":
 		if err := s.store.Update(func(cfg *config) error {
-			cfg.LastRunDate, cfg.PlannedDate, cfg.CurrentRunTime = "", "", ""
+			cfg.clearPlan()
+			cfg.LastRunDate = ""
 			cfg.AttemptDate, cfg.Attempted = "", nil
 			return nil
 		}); err != nil {
@@ -421,10 +424,10 @@ func (s *service) set(ctx context.Context, inv *command.Invocation) error {
 // update 改设置并回一句完成提示。改了时间的话，今天挑好的时刻作废，下一分钟按新设置重挑。
 func (s *service) update(ctx context.Context, inv *command.Invocation, mutate func(*config), done string) error {
 	if err := s.store.Update(func(cfg *config) error {
-		before := cfg.RunTime + cfg.RunTimeEnd
+		start, end, delay := cfg.RunTime, cfg.RunTimeEnd, cfg.RandomDelay
 		mutate(cfg)
-		if cfg.RunTime+cfg.RunTimeEnd != before {
-			cfg.PlannedDate, cfg.CurrentRunTime = "", ""
+		if cfg.RunTime != start || cfg.RunTimeEnd != end || cfg.RandomDelay != delay {
+			cfg.clearPlan()
 		}
 		return nil
 	}); err != nil {
@@ -450,12 +453,13 @@ func (s *service) show(ctx context.Context, inv *command.Invocation) error {
 		schedule = "每天 " + command.Code(cfg.RunTime+" ~ "+cfg.RunTimeEnd) + " 之间随机挑一分钟（北京时间）"
 	}
 	today := scheduleDate(cfg, time.Now())
-	status := "今天还没签"
+	status := "本轮还没签"
 	switch {
 	case cfg.LastRunDate == today:
-		status = "今天已经签过"
-	case cfg.PlannedDate == today && cfg.CurrentRunTime != "":
-		status = "今天在 " + command.Code(cfg.CurrentRunTime) + " 签"
+		status = "本轮已经签过"
+	case cfg.PlannedDate == today && cfg.NextRunAt != 0:
+		at := time.UnixMilli(cfg.NextRunAt).In(shanghai)
+		status = "本轮计划在 " + command.Code(at.Format(time.DateTime)) + " 签"
 	}
 	push := "未设置"
 	if cfg.BotToken != "" && cfg.PushChatID != "" {
@@ -464,7 +468,7 @@ func (s *service) show(ctx context.Context, inv *command.Invocation) error {
 	lines := []string{"📅 <b>签到设置</b>", "",
 		"时间：" + schedule,
 		"状态：" + status,
-		"随机延迟：" + command.Code(strconv.Itoa(cfg.RandomDelay)+" 分钟"),
+		"随机延迟上限：" + command.Code(strconv.Itoa(cfg.RandomDelay)+" 分钟"),
 		"机器人推送：" + push,
 		"汇总对话：" + command.Code(kit.OrDefault(cfg.LogChat, "未设置")),
 		fmt.Sprintf("签到目标：%d/%d 个开启", len(cfg.enabled()), len(cfg.Targets)),
@@ -489,46 +493,83 @@ func pick(cfg config, random func(int) int) string {
 	return formatClock((start + random(end-start)) % (24 * 60))
 }
 
-// schedule 每到整分钟看一次该不该签到。
-//
-// 原插件每分钟都重挑一次随机时刻，再看现在是不是刚好是那一分钟：等于每分钟抽一次签，
-// 一段时间抽下来一次都没中的机率大约三分之一，那天就没签。这里每天只挑一次、存下来，
-// 到了那一刻或者更晚（服务停过）就签。
-func (s *service) schedule(ctx context.Context, client *bot.Client) {
-	for {
-		now := time.Now()
-		if kit.Sleep(ctx, now.Truncate(time.Minute).Add(time.Minute).Sub(now)) != nil {
-			return
-		}
-		s.tick(ctx, client, time.Now())
+func (c *config) clearPlan() {
+	c.PlannedDate, c.CurrentRunTime, c.NextRunAt = "", "", 0
+}
+
+// plan 只在缺少本轮计划时调用。旧文件有选好的分钟就沿用，已经开始签到的直接续签。
+func (c *config) plan(date string, random func(int) int) {
+	if c.PlannedDate != date || c.CurrentRunTime == "" {
+		c.PlannedDate, c.CurrentRunTime = date, pick(*c, random)
+	}
+	c.NextRunAt = slotTime(*c).UnixMilli()
+	if c.RandomDelay > 0 && c.AttemptDate != date {
+		c.NextRunAt += int64(random(c.RandomDelay * 60_000))
 	}
 }
 
-func (s *service) tick(ctx context.Context, client *bot.Client, now time.Time) {
-	cfg, err := s.store.Read()
-	if err != nil {
-		return
-	}
-	today := scheduleDate(cfg, now)
-	if cfg.LastRunDate == today || len(cfg.enabled()) == 0 {
-		return
-	}
-	if cfg.PlannedDate != today || cfg.CurrentRunTime == "" {
-		cfg.PlannedDate, cfg.CurrentRunTime = today, pick(cfg, rand.IntN)
-		planned := cfg
-		if err := s.store.Update(func(stored *config) error {
-			stored.PlannedDate, stored.CurrentRunTime = planned.PlannedDate, planned.CurrentRunTime
-			return nil
-		}); err != nil {
-			client.Logger().Warn("checkin.save_failed", "error", err.Error())
+// 启动时和每个整分钟检查设置。计划落在下一分钟之前时，直接等到计划时刻。
+func (s *service) schedule(ctx context.Context, client *bot.Client) {
+	for ctx.Err() == nil {
+		next := s.tick(ctx, client, time.Now())
+		if kit.Sleep(ctx, time.Until(next)) != nil {
 			return
 		}
 	}
-	at := plannedTime(cfg)
+}
+
+func (s *service) tick(ctx context.Context, client *bot.Client, now time.Time) time.Time {
+	next := now.Truncate(time.Minute).Add(time.Minute)
+	cfg, err := s.store.Read()
+	if err != nil {
+		client.Logger().Warn("checkin.load_failed", "error", err.Error())
+		return next
+	}
+	today := scheduleDate(cfg, now)
+	if cfg.LastRunDate == today || len(cfg.enabled()) == 0 {
+		return next
+	}
+	if cfg.PlannedDate != today || cfg.NextRunAt == 0 {
+		if err := s.store.Update(func(stored *config) error {
+			today = scheduleDate(*stored, now)
+			stored.plan(today, rand.IntN)
+			cfg = *stored
+			return nil
+		}); err != nil {
+			client.Logger().Warn("checkin.save_failed", "error", err.Error())
+			return next
+		}
+	}
+	at := time.UnixMilli(cfg.NextRunAt)
 	if now.Before(at) {
+		if at.Before(next) {
+			return at
+		}
+		return next
+	}
+	s.runDue(ctx, client, today)
+	return next
+}
+
+// 等待期间不占用维护闸门，只有到点后实际执行的签到才会阻止自动更新。
+func (s *service) runDue(ctx context.Context, client *bot.Client, today string) {
+	if !s.running.TryLock() {
 		return
 	}
-	// 和摘要任务共用维护闸门；随机延迟和整轮签到都纳入活动统计。
+	defer s.running.Unlock()
+	// 拿到执行权前可能刚好有人手动签过，或修改了计划、目标。
+	cfg, err := s.store.Read()
+	if err != nil {
+		client.Logger().Warn("checkin.load_failed", "error", err.Error())
+		return
+	}
+	if cfg.LastRunDate == today || cfg.PlannedDate != today {
+		return
+	}
+	targets := cfg.enabled()
+	if len(targets) == 0 {
+		return
+	}
 	if s.a != nil && s.a.Registry != nil {
 		done, ok := s.a.Registry.Track()
 		if !ok {
@@ -536,26 +577,7 @@ func (s *service) tick(ctx context.Context, client *bot.Client, now time.Time) {
 		}
 		defer done()
 	}
-	if cfg.RandomDelay > 0 && kit.Sleep(ctx, time.Duration(rand.Int64N(int64(cfg.RandomDelay)*int64(time.Minute)))) != nil {
-		return
-	}
-	if !s.running.TryLock() {
-		return
-	}
-	defer s.running.Unlock()
-	// 等延迟的时候可能有人手动签过、改过设置，按最新的来。
-	if cfg, err = s.store.Read(); err != nil || cfg.LastRunDate == today {
-		return
-	}
-	// 延迟期间改过时间时，留给下一次 tick 按新计划判断。
-	if cfg.PlannedDate != today || now.Before(plannedTime(cfg)) {
-		return
-	}
-	targets := cfg.enabled()
-	if len(targets) == 0 {
-		return
-	}
-	client.Logger().Info("checkin.start", "targets", len(targets), "planned", cfg.CurrentRunTime)
+	client.Logger().Info("checkin.start", "targets", len(targets), "planned", time.UnixMilli(cfg.NextRunAt).In(shanghai))
 	summary, err := s.runAll(ctx, client, targets, "定时", today)
 	if err != nil {
 		client.Logger().Warn("checkin.interrupted", "error", err.Error())
@@ -566,8 +588,18 @@ func (s *service) tick(ctx context.Context, client *bot.Client, now time.Time) {
 	}
 }
 
-// scheduleDate 按开始时间归属跨午夜的一轮；午夜后仍是前一天开始的那一轮。
+// 延迟可能把上一轮推到今天。执行或补签时仍记在原来那一轮，不能先用今天的计划覆盖。
 func scheduleDate(cfg config, now time.Time) string {
+	today := windowDate(cfg, now)
+	if cfg.PlannedDate != "" && cfg.PlannedDate != today && cfg.PlannedDate != cfg.LastRunDate &&
+		cfg.NextRunAt != 0 && windowDate(cfg, time.UnixMilli(cfg.NextRunAt)) == today {
+		return cfg.PlannedDate
+	}
+	return today
+}
+
+// windowDate 按开始时间归属跨午夜的一轮；午夜后仍是前一天开始的那一轮。
+func windowDate(cfg config, now time.Time) string {
 	local := now.In(shanghai)
 	start, _ := parseClock(cfg.RunTime)
 	end, ranged := parseClock(cfg.RunTimeEnd)
@@ -577,8 +609,8 @@ func scheduleDate(cfg config, now time.Time) string {
 	return dateOf(local)
 }
 
-// plannedTime 兼容旧文件的日期和 HH:MM：选中的时间早于开始时间，就在次日。
-func plannedTime(cfg config) time.Time {
+// slotTime 把选中的 HH:MM 还原成加延迟前的时刻，跨午夜时可能在次日。
+func slotTime(cfg config) time.Time {
 	day, _ := time.ParseInLocation("2006/1/2", cfg.PlannedDate, shanghai)
 	minute, _ := parseClock(cfg.CurrentRunTime)
 	start, _ := parseClock(cfg.RunTime)

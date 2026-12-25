@@ -119,9 +119,11 @@ func click(ctx context.Context, client *bot.Client, peer tg.InputPeerClass, mess
 	case answer.Message != "":
 		return answer.Message, nil
 	}
-	edited := message.EditDate
+	// Telegram 的编辑时间只精确到秒，同一秒内再编辑要看正文有没有变化。
+	original := bot.MessageText(message)
 	reply, err := awaitMessage(ctx, client, peer, func(candidate *tg.Message) bool {
-		return !candidate.Out && (candidate.ID > message.ID || candidate.ID == message.ID && candidate.EditDate > edited)
+		edited := candidate.ID == message.ID && (candidate.EditDate > message.EditDate || bot.MessageText(candidate) != original)
+		return !candidate.Out && (candidate.ID > message.ID || edited)
 	})
 	switch {
 	case err != nil:

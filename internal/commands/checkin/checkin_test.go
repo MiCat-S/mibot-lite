@@ -125,6 +125,7 @@ type fakeBot struct {
 	mu       sync.Mutex
 	messages []*tg.Message
 	sent     []string
+	edited   string
 	clicked  []string
 	nextID   int
 	reply    func(id int) *tg.Message
@@ -163,6 +164,9 @@ func (f *fakeBot) Invoke(_ context.Context, input bin.Encoder, output bin.Decode
 			}
 		}
 		return respond(output, &tg.UpdateShortSentMessage{ID: id, Date: int(time.Now().Unix())})
+	case *tg.MessagesEditMessageRequest:
+		f.edited = request.Message
+		return respond(output, &tg.Updates{})
 	case *tg.MessagesGetHistoryRequest:
 		var history []tg.MessageClass
 		for index := len(f.messages) - 1; index >= 0; index-- {
@@ -261,6 +265,23 @@ func TestSignOneReadsEditedMessage(t *testing.T) {
 	client := fakeClient(t, fake)
 	reply, err := signOne(context.Background(), client, signTarget{Target: "@sign_bot", Command: "/start", CallbackData: "checkin"})
 	if err != nil || reply != "今日已签到，连续 3 天" {
+		t.Fatalf("%q %v", reply, err)
+	}
+}
+
+func TestSignOneReadsSecondEditWithinSameSecond(t *testing.T) {
+	fake := &fakeBot{reply: func(id int) *tg.Message {
+		msg := botMessage(id+1, "请点按钮", signButton("签到", "checkin"))
+		msg.SetEditDate(msg.Date)
+		return msg
+	}}
+	fake.answer = func(string) (*tg.MessagesBotCallbackAnswer, error) {
+		// 模拟机器人同一秒内再次编辑，Telegram 返回的 edit_date 仍是原值。
+		fake.messages[len(fake.messages)-1].Message = "签到成功 +5"
+		return &tg.MessagesBotCallbackAnswer{}, nil
+	}
+	reply, err := signOne(t.Context(), fakeClient(t, fake), signTarget{Target: "@sign_bot", Command: "/start", ButtonText: "签到"})
+	if err != nil || reply != "签到成功 +5" {
 		t.Fatalf("%q %v", reply, err)
 	}
 }
