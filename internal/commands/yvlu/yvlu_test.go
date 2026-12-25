@@ -99,6 +99,7 @@ func TestParseYvluStyles(t *testing.T) {
 		{".yvlu png scale 4", true, 1, false, "image", "", "", false, 4, "", ""},
 		{".yvlu twitter f google 说的 hidden", true, 1, false, "quote", "", "twitter", false, 0, "google 说的 hidden", ""},
 		{".yvlu u google 2 blob", true, 2, false, "quote", "", "blob", false, 0, "", "google"},
+		{".yvlu u classic", true, 1, false, "quote", "", "", false, 0, "", "classic"},
 		// 不带 # 的三位数是消息数，不是颜色；scale 超出范围、bg 后面不是颜色都算写错。
 		{".yvlu 123", true, 123, false, "quote", "", "", false, 0, "", ""},
 		{".yvlu scale 30", false, 0, false, "", "", "", false, 0, "", ""},
@@ -122,6 +123,13 @@ func TestParseYvluStyles(t *testing.T) {
 		want := []any{item.count, item.reply, item.format, item.background, item.brand, item.hidden, item.scale, item.fakeText, item.fakeTarget}
 		if !slices.Equal(got, want) {
 			t.Errorf("%q:\n got %v\nwant %v", item.text, got, want)
+		}
+	}
+	for text, want := range map[string]string{".yvlu classic": "classic", ".yvlu r 3 classic": "classic", ".yvlu classic f 你好": "classic", ".yvlu 3": "", ".yvlu f classic": ""} {
+		fields := strings.Fields(text)
+		options, ok := parseYvlu(&command.Invocation{Prefix: ".", Command: "yvlu", Args: fields[1:], Text: text})
+		if !ok || options.Style != want {
+			t.Errorf("%q: style %q ok=%v, want %q", text, options.Style, ok, want)
 		}
 	}
 	options, _ := parseYvlu(&command.Invocation{Prefix: ".", Command: "yvlu", Args: []string{"bg", "random"}, Text: ".yvlu bg random"})
